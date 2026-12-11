@@ -19,6 +19,7 @@ class Rules:
     min_advantage: float
     report_minutes: int
     auto_promote: bool
+    allow_short: bool = False
 
     def __post_init__(self):
         finite = (self.initial_usd, self.allocation, self.fee, self.extra_slippage,
@@ -33,7 +34,7 @@ class Rules:
         for value in (self.train_hours, self.trial_hours, self.trial_min_closes, self.report_minutes):
             if type(value) is not int or value < 1:
                 raise ValueError("Интервалы и количество сделок должны быть целыми положительными числами")
-        if self.train_hours < 300 or type(self.auto_promote) is not bool:
+        if self.train_hours < 300 or not all(type(flag) is bool for flag in (self.auto_promote, self.allow_short)):
             raise ValueError("Проверь окно обучения и переключатель смены модели")
 
 
@@ -56,6 +57,8 @@ def account(initial):
 
 
 def equity(wallet, quote, rules):
+    if wallet["qty"] < 0:
+        return wallet["cash"] + wallet["entry"]["short_credit"] + wallet["qty"] * quote.buy(rules)
     return wallet["cash"] + wallet["qty"] * quote.sell(rules)
 
 
@@ -69,30 +72,53 @@ def decide(wallet, forecast, quote, rules, ts):
     result = {"signal": forecast, "cost": cost, "action": "skip", "trade": None,
               "reason": "лимит просадки" if wallet["halted"] else "порог сигнала",
               "new_halt": wallet["halted"] and not was_halted}
-    if wallet["qty"] and (wallet["halted"] or (forecast is not None and forecast <= 0)):
-        qty = wallet["qty"]
-        gross = qty * quote.bid * (1 - rules.extra_slippage)
-        fee = gross * rules.fee
-        credit = gross - fee
-        result.update(action="sell", trade={"qty": qty, "fill": gross / qty, "fee": fee,
-                                            "entry_ts": wallet["entry"]["ts"],
-                                            "pnl": credit - wallet["entry"]["cost"]})
-        wallet.update(cash=wallet["cash"] + credit, qty=0.0, entry=None, closes=wallet["closes"] + 1)
-    elif not wallet["qty"] and not wallet["halted"] and forecast is not None and forecast > cost:
+    qty = wallet["qty"]
+    if qty:
+        side = "long" if qty > 0 else "short"
+        turns_against = forecast is not None and forecast * qty <= 0
+        if wallet["halted"] or turns_against:
+            action = "sell" if qty > 0 else "buy"
+            fill = fill_price(quote, rules, action)
+            fee = abs(qty) * fill * rules.fee
+            result.update(action=action, trade={
+                "qty": abs(qty), "fill": fill, "fee": fee, "side": side,
+                "entry_ts": wallet["entry"]["ts"], "pnl": value - wallet["cash"] - wallet["entry"]["cost"],
+            })
+            wallet.update(cash=value, qty=0.0, entry=None, closes=wallet["closes"] + 1)
+        else:
+            result["reason"] = "позиция остаётся открытой"
+    elif not wallet["halted"] and forecast is not None and (
+        forecast > cost or (rules.allow_short and forecast < -cost)
+    ):
+        side = "long" if forecast > 0 else "short"
+        action = "buy" if side == "long" else "sell"
+        fill = fill_price(quote, rules, action)
         budget = wallet["cash"] * rules.allocation
-        qty = budget / quote.buy(rules)
-        if wallet["cash"] - budget + qty * quote.sell(rules) <= wallet["peak"] * (1 - rules.max_drawdown):
+        qty = budget / (fill * (1 + rules.fee))
+        fee = qty * fill * rules.fee
+        entry = {"ts": ts, "cost": budget}
+        if side == "short":
+            # Keep collateral and sale proceeds locked until the BTC is bought back.
+            entry["short_credit"] = budget + qty * fill - fee
+            qty = -qty
+        opened = {**wallet, "cash": wallet["cash"] - budget, "qty": qty, "entry": entry}
+        if equity(opened, quote, rules) <= wallet["peak"] * (1 - rules.max_drawdown):
             result["reason"] = "издержки входа превысят лимит просадки"
         else:
-            fill = quote.ask * (1 + rules.extra_slippage)
-            result.update(action="buy", trade={"qty": qty, "fill": fill, "fee": qty * fill * rules.fee})
-            wallet.update(cash=wallet["cash"] - budget, qty=qty, entry={"ts": ts, "cost": budget})
+            result.update(action=action, trade={"qty": abs(qty), "fill": fill, "fee": fee, "side": side})
+            wallet.update(opened)
     elif forecast is None and not wallet["halted"]:
         result["reason"] = "нет сигнала на непрерывных данных"
     value = equity(wallet, quote, rules)
     wallet["drawdown"] = max(wallet["drawdown"], 1 - value / wallet["peak"])
     result.update(equity=value, drawdown=wallet["drawdown"], halted=wallet["halted"])
     return result
+
+
+def fill_price(quote, rules, action):
+    if action == "buy":
+        return quote.ask * (1 + rules.extra_slippage)
+    return quote.bid * (1 - rules.extra_slippage)
 
 
 def trial_choice(trial, ts, rules):

@@ -10,5 +10,6 @@
   "trial_min_closes": 5,
   "min_advantage": 0.0025,
   "report_minutes": 30,
-  "auto_promote": true
+  "auto_promote": true,
+  "allow_short": true
 }

@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from trader.__main__ import ROOT, connect, notify, run_tick
-from trader.engine import Quote, Rules, account, decide, trial_choice
+from trader.engine import Quote, Rules, account, decide, equity, trial_choice
 from trader.market import HOUR, Bar
 from trader.model import fit
 
@@ -34,6 +34,46 @@ class TraderTest(unittest.TestCase):
         self.assertAlmostEqual(sell["trade"]["pnl"], sell["equity"] - 1000)
         self.assertTrue(sell["new_halt"])
         self.assertEqual(decide(wallet, 0.1, Quote(50, 51, 6 * HOUR), RULES, 5 * HOUR)["action"], "skip")
+
+    def test_short_pays_both_fees_and_makes_money_when_btc_falls(self):
+        wallet = account(1000)
+        quotes = Quote(99, 100, HOUR)
+        opened = decide(wallet, -0.02, quotes, RULES, 0)
+        self.assertEqual(opened["trade"]["side"], "short")
+        self.assertEqual(opened["action"], "sell")
+        self.assertAlmostEqual(wallet["cash"], 750)
+        self.assertLess(wallet["qty"], 0)
+        self.assertLess(equity(wallet, quotes, RULES), 1000)
+        closed = decide(wallet, 0.02, Quote(89, 90, 2 * HOUR), RULES, HOUR)
+        self.assertEqual(closed["action"], "buy")
+        self.assertEqual(closed["trade"]["side"], "short")
+        entry = opened["trade"]
+        exit_trade = closed["trade"]
+        expected = entry["qty"] * (entry["fill"] - exit_trade["fill"]) - entry["fee"] - exit_trade["fee"]
+        self.assertGreater(expected, 0)
+        self.assertAlmostEqual(exit_trade["pnl"], expected)
+        self.assertAlmostEqual(wallet["cash"], 1000 + expected)
+        self.assertEqual(wallet["qty"], 0)
+
+    def test_small_negative_signal_waits_and_rising_price_hits_short_risk_limit(self):
+        wallet = account(1000)
+        quote = Quote(99.9, 100, HOUR)
+        self.assertEqual(decide(wallet, -0.002, quote, RULES, 0)["action"], "skip")
+        self.assertEqual(decide(wallet, -0.03, quote, replace(RULES, allow_short=False), 0)["action"], "skip")
+        self.assertEqual(decide(wallet, -0.03, quote, RULES, 0)["action"], "sell")
+        stop = decide(wallet, -0.03, Quote(160, 161, 2 * HOUR), RULES, HOUR)
+        self.assertTrue(stop["new_halt"])
+        self.assertEqual(stop["trade"]["side"], "short")
+        self.assertLess(stop["trade"]["pnl"], 0)
+        self.assertEqual(wallet["qty"], 0)
+
+    def test_existing_long_survives_upgrade_and_closes_without_short_metadata(self):
+        wallet = {**account(1000), "cash": 750, "qty": 2.5, "entry": {"ts": 0, "cost": 250}}
+        closed = decide(wallet, -0.03, Quote(99.9, 100, 2 * HOUR), RULES, HOUR)
+        self.assertEqual(closed["trade"]["side"], "long")
+        self.assertEqual(closed["action"], "sell")
+        self.assertIsNone(wallet["entry"])
+        self.assertEqual(wallet["qty"], 0)
 
     def test_history_weight_uses_only_available_labels(self):
         history = bars(400)

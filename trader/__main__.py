@@ -3,8 +3,8 @@ import json
 import os
 import sqlite3
 import time
-from dataclasses import asdict
-from datetime import datetime, timezone
+from dataclasses import asdict, replace
+from datetime import date, datetime, time as utc_time, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -62,10 +62,14 @@ def report(state, main, quote, rules, missed, note):
         f"Макс. просадка: {100 * active['drawdown']:.2f}%. Закрыто сделок: {active['closes']}.",
         f"Активная модель, данные до {model_date(state['model'])}.",
     ]
+    qty = active["qty"]
+    if qty:
+        lines.append(f"Открыта позиция: {'лонг' if qty > 0 else 'шорт'}, {abs(qty):.6f} BTC.")
     if main["trade"]:
-        side = "Покупка" if main["action"] == "buy" else "Продажа"
         trade = main["trade"]
-        lines.append(f"{side}: {trade['qty']:.6f} BTC по ${trade['fill']:,.2f}, комиссия ${trade['fee']:.2f}.")
+        event = "Закрытие" if "pnl" in trade else "Открытие"
+        side = "лонга" if trade["side"] == "long" else "шорта"
+        lines.append(f"{event} {side}: {trade['qty']:.6f} BTC по ${trade['fill']:,.2f}, комиссия ${trade['fee']:.2f}.")
         if "pnl" in trade:
             lines.append(f"Итог этой сделки после комиссий: ${trade['pnl']:+.2f}.")
     elif main.get("action") == "skip":
@@ -131,8 +135,9 @@ def run_tick(db, rules, bars, quote):
         for row in db.execute("SELECT body FROM decisions WHERE arm='active' AND ts >= ?",
                               (ts - rules.train_hours * HOUR,)):
             decision = json.loads(row["body"])
-            if decision["action"] == "sell" and decision["trade"]["pnl"] < 0:
-                losses.append(decision["trade"]["entry_ts"])
+            trade = decision["trade"]
+            if trade and trade.get("pnl", 0) < 0:
+                losses.append(trade["entry_ts"])
         existing_trial = state.get("trial")
         old_model = state.get("model")
         decisions, note = tick(state, history, quote, rules, losses)
@@ -174,20 +179,25 @@ def notify(db):
         print(f"Telegram подтвердил отчёт {row['ts']}.")
 
 
-def backtest(bars, rules):
+def backtest(bars, rules, start=None, end=None):
     bars = sorted({bar.ts: bar for bar in bars}.values(), key=lambda bar: bar.ts)
     if len(bars) < 450:
         raise ValueError("Для проверки нужно минимум 450 часовых свечей")
-    split = len(bars) * 7 // 10
+    split = sum(bar.ts < start for bar in bars) if start is not None else len(bars) * 7 // 10
+    stop = sum(bar.ts < end for bar in bars) if end is not None else len(bars)
+    if split >= stop:
+        raise ValueError("Нет свечей в выбранном периоде")
     frozen = fit(bars[:split], rules.train_hours)
     if frozen is None:
         raise ValueError("Тренировочный период содержит слишком мало непрерывной истории")
     active = frozen
-    wallets = {k: account(rules.initial_usd) for k in ("fixed", "rolling")}
-    outcomes = {}
-    first = bars[split].open
+    arms = {(rolling, short): account(rules.initial_usd)
+            for rolling in (False, True) for short in (False, True)}
+    settings = {short: replace(rules, allow_short=short) for short in (False, True)}
+    closes = {key: {"long": 0, "short": 0} for key in arms}
+    first = None
     count = 0
-    for i in range(split, len(bars)):
+    for i in range(split, stop):
         future, known = bars[i], bars[i - 1]
         if future.ts - known.ts != HOUR:
             continue
@@ -195,19 +205,31 @@ def backtest(bars, rules):
             active = fit(bars[:i], rules.train_hours) or active
         x = features(bars, i - 1)
         quote = Quote(future.open, future.open, future.ts)
-        for key, model in (("fixed", frozen), ("rolling", active)):
-            outcomes[key] = decide(wallets[key], predict(model, x), quote, rules, known.ts)
+        if first is None:
+            first = quote
+        signals = {False: predict(frozen, x), True: predict(active, x)}
+        for (rolling, short), wallet in arms.items():
+            action = decide(wallet, signals[rolling], quote, settings[short], known.ts)
+            trade = action["trade"]
+            if trade and "pnl" in trade:
+                closes[rolling, short][trade["side"]] += 1
         count += 1
     if not count:
         raise ValueError("Недостаточно непрерывных свечей для проверки")
-    latest = bars[-1]
+    latest = bars[stop - 1]
     quote = Quote(latest.close, latest.close, latest.ts + HOUR)
-    print(f"Историческая симуляция, {count} часов, без биржевого спреда (комиссия и сдвиг цены учтены).")
-    for key, label in (("fixed", "Фиксированная модель"), ("rolling", "Переобучение раз в сутки")):
-        result = equity(wallets[key], quote, rules) / rules.initial_usd - 1
-        drawdown = max(outcomes[key]["drawdown"], 1 - equity(wallets[key], quote, rules) / wallets[key]["peak"])
-        print(f"{label}: {result:+.2%}, закрыто {wallets[key]['closes']}, просадка {drawdown:.2%}.")
-    passive = quote.sell(rules) / Quote(first, first, 0).buy(rules) - 1
+    print(f"Историческая симуляция по ценам спота, {count} часов. "
+          f"Комиссия {rules.fee:.2%} и проскальзывание {rules.extra_slippage:.2%} за сторону.")
+    for (rolling, short), wallet in arms.items():
+        label = "Переобучение раз в сутки" if rolling else "Фиксированная модель"
+        mode = "лонг и шорт" if short else "только лонг"
+        value = equity(wallet, quote, rules)
+        result = value / rules.initial_usd - 1
+        drawdown = max(wallet["drawdown"], 1 - value / wallet["peak"])
+        sides = closes[rolling, short]
+        print(f"{label}, {mode}: {result:+.2%}, закрыто лонгов {sides['long']}, "
+              f"шортов {sides['short']}, просадка {drawdown:.2%}.")
+    passive = quote.sell(rules) / first.buy(rules) - 1
     print(f"Купить BTC и держать: {passive:+.2%}. Остаться в USD: 0.00%.")
 
 
@@ -223,10 +245,14 @@ def main():
     importer.add_argument("csv", type=Path)
     history = commands.add_parser("backtest", help="Проверить фиксированную и переобучаемую модели")
     history.add_argument("--csv", type=Path)
+    history.add_argument("--from-date", type=date.fromisoformat, help="Начало проверки, YYYY-MM-DD (UTC)")
+    history.add_argument("--until-date", type=date.fromisoformat, help="Конец проверки, дата не включается")
     args = parser.parse_args()
     rules = Rules(**json.loads(args.config.read_text(encoding="utf-8")))
     if args.command == "backtest":
-        backtest(read_csv(args.csv) if args.csv else live_market()[0], rules)
+        dates = [int(datetime.combine(day, utc_time.min, tzinfo=timezone.utc).timestamp()) if day else None
+                 for day in (args.from_date, args.until_date)]
+        backtest(read_csv(args.csv) if args.csv else live_market()[0], rules, *dates)
         return
     db = connect(args.db)
     try:
