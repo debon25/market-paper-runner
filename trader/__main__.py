@@ -50,14 +50,15 @@ def journal(db, ts, arm, quote, decision, model, rules):
                (ts, arm, quote.received_at, quote.bid, quote.ask, json.dumps(body)))
 
 
-def report(state, main, quote, rules, ts, missed, note):
+def report(state, main, quote, rules, missed, note):
     active = state["active"]
-    net = 100 * (main["equity"] / rules.initial_usd - 1)
+    value = equity(active, quote, rules)
+    net = 100 * (value / rules.initial_usd - 1)
     passive = 100 * (state["hold_qty"] * quote.sell(rules) / rules.initial_usd - 1)
     stamp = datetime.fromtimestamp(quote.received_at, timezone.utc).strftime("%d.%m %H:%M UTC")
     lines = [
         f"₿ BTC/USD · виртуальный счёт · {stamp}",
-        f"Портфель: ${main['equity']:,.2f} ({net:+.2f}%). Держать BTC: {passive:+.2f}%.",
+        f"Портфель: ${value:,.2f} ({net:+.2f}%). Держать BTC: {passive:+.2f}%.",
         f"Макс. просадка: {100 * active['drawdown']:.2f}%. Закрыто сделок: {active['closes']}.",
         f"Активная модель, данные до {model_date(state['model'])}.",
     ]
@@ -67,6 +68,10 @@ def report(state, main, quote, rules, ts, missed, note):
         lines.append(f"{side}: {trade['qty']:.6f} BTC по ${trade['fill']:,.2f}, комиссия ${trade['fee']:.2f}.")
         if "pnl" in trade:
             lines.append(f"Итог этой сделки после комиссий: ${trade['pnl']:+.2f}.")
+    elif main.get("action") == "skip":
+        lines.append(f"Решение на последней свече: пропустить ({main['reason']}).")
+    else:
+        lines.append("Новой свечи пока нет. Портфель оценён по текущей цене.")
     if active["halted"]:
         lines.append("Новые входы остановлены лимитом просадки.")
     if missed:
@@ -81,6 +86,25 @@ def report(state, main, quote, rules, ts, missed, note):
     return "\n".join(lines)
 
 
+def queue_report(db, state, rules, quote, main, missed=0, note=None):
+    interval = rules.report_minutes * 60
+    slot = quote.received_at // interval * interval
+    previous_slot = state.get("last_periodic_slot")
+    due = previous_slot is None or slot > previous_slot
+    if not (due or missed or note or main["trade"] or main.get("new_halt")):
+        return False
+    message = report(state, main, quote, rules, missed, note)
+    db.execute("INSERT INTO outbox VALUES (?, ?)", (quote.received_at, message))
+    if due:
+        state["last_periodic_slot"] = slot
+    print(message)
+    return True
+
+
+def save_state(db, state):
+    db.execute("INSERT OR REPLACE INTO state VALUES (1, ?)", (json.dumps(state),))
+
+
 def run_tick(db, rules, bars, quote):
     ts = bars[-1].ts
     db.execute("BEGIN IMMEDIATE")
@@ -88,16 +112,18 @@ def run_tick(db, rules, bars, quote):
         row = db.execute("SELECT body FROM state WHERE id=1").fetchone()
         state = json.loads(row["body"]) if row else {}
         previous = state.get("last_ts")
-        if previous is not None and ts <= previous:
-            print("Эта свеча уже обработана.")
-            return
         if row and state["rules"]["initial_usd"] != rules.initial_usd:
             raise ValueError("Для другого стартового капитала нужен отдельный файл состояния")
-        if row and state["rules"] != asdict(rules):
-            trial_rules = {k: v for k, v in asdict(rules).items() if k != "report_hours"}
-            if any(state["rules"][key] != value for key, value in trial_rules.items()):
-                state["trial"] = None
-                state["last_trial_end"] = ts - HOUR * 24
+        if previous is not None and ts <= previous:
+            if queue_report(db, state, rules, quote, {"trade": None}):
+                save_state(db, state)
+            print("Эта свеча уже обработана.")
+            return
+        current_rules = asdict(rules)
+        if row and any(state["rules"].get(key) != value
+                       for key, value in current_rules.items() if key != "report_minutes"):
+            state["trial"] = None
+            state["last_trial_end"] = ts - HOUR * 24
         save_bars(db, bars)
         history = [Bar(*row) for row in db.execute("SELECT * FROM bars WHERE ts BETWEEN ? AND ? ORDER BY ts",
                                                   (ts - (rules.train_hours + 30) * HOUR, ts))]
@@ -116,16 +142,10 @@ def run_tick(db, rules, bars, quote):
             journal(db, ts, arm, quote, decision, used, rules)
         main = decisions["active"]
         skipped = max(0, (ts - previous) // HOUR - 1) if previous is not None else 0
-        if (note or main["trade"] or main["new_halt"] or skipped
-                or ts - state.get("last_report", 0) >= rules.report_hours * HOUR):
-            message = report(state, main, quote, rules, ts, skipped, note)
-            db.execute("INSERT INTO outbox VALUES (?, ?)", (ts, message))
-            state["last_report"] = ts
-            print(message)
-        else:
+        if not queue_report(db, state, rules, quote, main, skipped, note):
             print(f"Свеча {ts}: {main['action']}, портфель ${main['equity']:.2f}.")
-        state.update(last_ts=ts, rules=asdict(rules))
-        db.execute("INSERT OR REPLACE INTO state VALUES (1, ?)", (json.dumps(state),))
+        state.update(last_ts=ts, rules=current_rules)
+        save_state(db, state)
 
 
 def notify(db):

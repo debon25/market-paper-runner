@@ -88,6 +88,26 @@ class TraderTest(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_half_hour_report_reuses_candle_without_repeating_decision(self):
+        with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(work) / "state.sqlite3"
+            db = connect(path)
+            history = bars(400)
+            start = 400 * HOUR
+            run_tick(db, RULES, history, Quote(139, 140, start + 120))
+            db.close()
+            db = connect(path)
+            try:
+                run_tick(db, RULES, history, Quote(139, 140, start + 15 * 60))
+                run_tick(db, RULES, history, Quote(140, 141, start + 31 * 60))
+                run_tick(db, RULES, history, Quote(140, 141, start + 36 * 60))
+                reports = db.execute("SELECT ts, body FROM outbox ORDER BY ts").fetchall()
+                self.assertEqual([row["ts"] for row in reports], [start + 120, start + 31 * 60])
+                self.assertIn("Новой свечи пока нет", reports[1]["body"])
+                self.assertEqual(db.execute("SELECT count(*) FROM decisions").fetchone()[0], 1)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

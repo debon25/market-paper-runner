@@ -17,7 +17,7 @@ class Rules:
     trial_min_coverage: float
     trial_min_closes: int
     min_advantage: float
-    report_hours: int
+    report_minutes: int
     auto_promote: bool
 
     def __post_init__(self):
@@ -30,9 +30,9 @@ class Rules:
                 or not 0 < self.max_drawdown <= 0.5
                 or not 0 < self.trial_min_coverage <= 1 or self.min_advantage < 0):
             raise ValueError("Проверь денежные лимиты и пороги")
-        for value in (self.train_hours, self.trial_hours, self.trial_min_closes, self.report_hours):
+        for value in (self.train_hours, self.trial_hours, self.trial_min_closes, self.report_minutes):
             if type(value) is not int or value < 1:
-                raise ValueError("Часы и количество сделок должны быть целыми положительными числами")
+                raise ValueError("Интервалы и количество сделок должны быть целыми положительными числами")
         if self.train_hours < 300 or type(self.auto_promote) is not bool:
             raise ValueError("Проверь окно обучения и переключатель смены модели")
 
