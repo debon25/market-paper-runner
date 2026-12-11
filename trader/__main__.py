@@ -6,6 +6,7 @@ import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -128,8 +129,8 @@ def run_tick(db, rules, bars, quote):
 
 
 def notify(db):
-    token = os.environ.get("TG_TOKEN")
-    chat_id = os.environ.get("TG_CHAT_ID")
+    token = os.environ.get("TG_TOKEN", "").strip()
+    chat_id = os.environ.get("TG_CHAT_ID", "").strip()
     if not token or not chat_id:
         print("Telegram ещё не настроен. Отчёты сохранены в журнале.")
         return
@@ -144,8 +145,10 @@ def notify(db):
             with urlopen(request, timeout=8) as response:
                 if not json.load(response)["ok"]:
                     raise RuntimeError("Telegram отклонил сообщение")
-        except Exception:
-            raise RuntimeError("Не удалось доставить отчёт. Он оставлен в очереди.") from None
+        except HTTPError as error:
+            raise RuntimeError(f"Telegram вернул HTTP {error.code}. Отчёт оставлен в очереди.") from None
+        except (URLError, TimeoutError, ValueError, KeyError, RuntimeError):
+            raise RuntimeError("Не удалось подтвердить доставку Telegram. Отчёт оставлен в очереди.") from None
         with db:
             db.execute("DELETE FROM outbox WHERE ts=?", (row["ts"],))
         print(f"Telegram подтвердил отчёт {row['ts']}.")
