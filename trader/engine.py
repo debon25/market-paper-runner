@@ -2,7 +2,7 @@ import math
 from dataclasses import dataclass
 
 from .market import HOUR
-from .model import features, fit, predict
+from .model import HORIZON, MIN_EXAMPLES, features, fit, predict
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,7 @@ class Rules:
         for value in (self.train_hours, self.trial_hours, self.trial_min_closes, self.report_minutes):
             if type(value) is not int or value < 1:
                 raise ValueError("Интервалы и количество сделок должны быть целыми положительными числами")
-        if self.train_hours < 300 or not all(type(flag) is bool for flag in (self.auto_promote, self.allow_short)):
+        if self.train_hours < MIN_EXAMPLES + HORIZON or not all(type(flag) is bool for flag in (self.auto_promote, self.allow_short)):
             raise ValueError("Проверь окно обучения и переключатель смены модели")
 
 
@@ -110,8 +110,12 @@ def decide(wallet, forecast, quote, rules, ts, *, probe_direction=None):
         else:
             result.update(action=action, trade={"qty": abs(qty), "fill": fill, "fee": fee, "side": side})
             wallet.update(opened)
+    elif direction < 0 and not rules.allow_short and not wallet["halted"]:
+        result["reason"] = "сделки на падение отключены"
     elif forecast is None and not wallet["halted"]:
         result["reason"] = "нет сигнала на непрерывных данных"
+    if result["trade"] and not wallet["halted"]:
+        result["reason"] = "смена направления прогноза" if qty else "прогноз покрывает расходы"
     value = equity(wallet, quote, rules)
     wallet["drawdown"] = max(wallet["drawdown"], 1 - value / wallet["peak"])
     result.update(equity=value, drawdown=wallet["drawdown"], halted=wallet["halted"])

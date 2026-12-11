@@ -1,10 +1,11 @@
 import argparse
 import json
 import os
+import re
 import sqlite3
 import time
 from dataclasses import asdict, replace
-from datetime import date, datetime, time as utc_time, timezone
+from datetime import date, datetime, time as utc_time, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -13,7 +14,7 @@ from urllib.request import Request, urlopen
 from .engine import Quote, Rules, account, decide, equity, tick
 from .experiments import NAMES, experiment_tick
 from .market import HOUR, PAIRS, Bar, live_market, read_csv
-from .model import features, fit, model_date, predict
+from .model import features, fit, predict
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,60 +52,96 @@ def journal(db, ts, arm, quote, decision, model, rules):
                (ts, arm, quote.received_at, quote.bid, quote.ask, json.dumps(body)))
 
 
+def money(value):
+    return f"${value:,.2f}".replace(",", " ").replace(".", ",")
+
+
+def position(wallet):
+    if wallet["halted"]:
+        return "⛔ остановлен"
+    if not wallet["qty"]:
+        return "⏳ ждёт"
+    return "🟢 на рост" if wallet["qty"] > 0 else "🔴 на падение"
+
+
 def report(state, main, quote, rules, missed, note):
     asset = state.get("asset", "BTC")
+    title = {"BTC": "Биткоин", "ETH": "Эфир"}[asset]
     active = state["active"]
     value = equity(active, quote, rules)
-    net = 100 * (value / rules.initial_usd - 1)
-    passive = 100 * (state["hold_qty"] * quote.sell(rules) / rules.initial_usd - 1)
-    stamp = datetime.fromtimestamp(quote.received_at, timezone.utc).strftime("%d.%m %H:%M UTC")
+    net = value / rules.initial_usd - 1
+    passive = state["hold_qty"] * quote.sell(rules) / rules.initial_usd - 1
     lines = [
-        f"{asset}/USD · виртуальный счёт · {stamp}",
-        f"Портфель: ${value:,.2f} ({net:+.2f}%). Держать {asset}: {passive:+.2f}%.",
-        f"Макс. просадка: {100 * active['drawdown']:.2f}%. Закрыто сделок: {active['closes']}.",
-        f"Активная модель, данные до {model_date(state['model'])}.",
+        f"{title} · {asset}/USD · симуляция",
+        f"Цена сейчас ≈ {money((quote.bid + quote.ask) / 2)}",
+        "",
+        f"💼 Основной счёт · {money(value)} ({net:+.2%})",
+        "⛔ Входы остановлены" if active["halted"] else (
+            f"Сделка {position(active)}" if active["qty"] else "⏳ Бот ждёт подходящего момента"
+        ),
     ]
-    qty = active["qty"]
-    if qty:
-        lines.append(f"Открыта позиция: {'лонг' if qty > 0 else 'шорт'}, {abs(qty):.6f} {asset}.")
-    if main["trade"]:
-        trade = main["trade"]
-        event = "Закрытие" if "pnl" in trade else "Открытие"
-        side = "лонга" if trade["side"] == "long" else "шорта"
-        lines.append(f"{event} {side}: {trade['qty']:.6f} {asset} по ${trade['fill']:,.2f}, комиссия ${trade['fee']:.2f}.")
+    trade = main.get("trade")
+    if trade:
+        side = "на рост" if trade["side"] == "long" else "на падение"
+        event = "Закрыта" if "pnl" in trade else "Открыта"
+        lines.extend([f"{event} сделка {side} по {money(trade['fill'])}",
+                      f"{trade['qty']:.6f} {asset} · комиссия ${trade['fee']:.2f}"])
         if "pnl" in trade:
-            lines.append(f"Итог этой сделки после комиссий: ${trade['pnl']:+.2f}.")
-    elif main.get("action") == "skip":
-        lines.append(f"Решение на последней свече: пропустить ({main['reason']}).")
-    else:
-        lines.append("Новой свечи пока нет. Портфель оценён по текущей цене.")
+            lines.append(f"Итог сделки с расходами {trade['pnl']:+.2f} $")
     if active["halted"]:
-        lines.append("Новые входы остановлены лимитом просадки.")
+        lines.append("Достигнут лимит потерь. Новых входов не будет.")
+    elif active["qty"]:
+        entry = active["entry"]
+        pnl = value - active["cash"] - entry["cost"]
+        lines.append(f"Если закрыть сейчас, итог {pnl:+.2f} $")
+    elif not trade:
+        reason = main.get("reason")
+        if reason == "порог сигнала":
+            lines.append("Прогноз слишком слабый, чтобы покрыть расходы.")
+        elif reason == "нет сигнала на непрерывных данных":
+            lines.append("Для прогноза пока не хватает данных.")
+        elif reason:
+            lines.append(reason.capitalize() + ".")
+    lines.extend([f"Закрыто сделок · {active['closes']}",
+                  f"Самое большое падение счёта от пика · {active['drawdown']:.2%}",
+                  f"Если бы просто держали {asset} · {passive:+.2%}"])
     if missed:
-        lines.append(f"Пропущено запусков по свечам: {missed}. Прошлые заявки не имитировались.")
+        lines.extend(["", f"⚠️ Пропущено часов · {missed}. Сделок задним числом нет."])
+    lab = state.get("lab")
+    if lab:
+        lines.extend(["", "🧪 Эксперименты · отдельные счета"])
+        for key, wallet in lab["wallets"].items():
+            result = equity(wallet, quote, rules) / rules.initial_usd - 1
+            lines.append(f"{NAMES[key]} · {position(wallet)} · {result:+.2%}")
+        count = min(map(len, lab["scores"].values()))
+        if lab["wallets"]["learn"]["halted"]:
+            lines.append("Обучаемый счёт достиг лимита потерь.")
+        elif count < 3 and not any(lab["wallets"][key]["halted"] for key in lab["scores"]):
+            lines.append(f"До первого выбора осталось сравнений · {3 - count}")
+        elif "choice" in lab:
+            selected = NAMES.get(lab["choice"], "пропустить вход")
+            lines.append(f"Последний выбор · {selected.lower()}")
+        lines.append("Проценты учитывают расходы и открытые сделки.")
     trial = state["trial"] or (state.get("last_trial") if note else None)
     if trial:
-        outcomes = ", ".join(f"{LABELS[key]} {100 * (value / rules.initial_usd - 1):+.2f}%"
-                             for key, value in trial["last"].items())
-        lines.append(f"Сравнение моделей, наблюдений {trial['observed']}/{rules.trial_hours}: {outcomes}.")
+        lines.extend(["", "📊 Проверка новых моделей",
+                      f"Наблюдений · {trial['observed']} из {rules.trial_hours}"])
+        for key, amount in trial["last"].items():
+            lines.append(f"{LABELS[key].capitalize()} · {amount / rules.initial_usd - 1:+.2%}")
     if note:
-        lines.append(note.capitalize() + ".")
-    if "lab" in state:
-        lines.append("Отдельные эксперименты")
-        for key, wallet in state["lab"]["wallets"].items():
-            net = equity(wallet, quote, rules) / rules.initial_usd - 1
-            position = "ждёт"
-            if wallet["qty"]:
-                position = "лонг" if wallet["qty"] > 0 else "шорт"
-            if wallet["halted"]:
-                position = "остановлен"
-            lines.append(f"{NAMES[key]} · {position} · {net:+.2%} · закрыто {wallet['closes']}")
-        lab = state["lab"]
-        if "choice" in lab:
-            selected = NAMES.get(lab["choice"], "пропуск")
-            count = min(map(len, lab["scores"].values()))
-            lines.append(f"Последний выбор: {selected}. Сравнение по {count} сделкам каждого правила из 12.")
+        lines.append(note.replace("«market»", "«свежий рынок»").replace(
+            "«experience»", "«рынок и свои сделки»").capitalize() + ".")
+    lines = [re.sub(r"(?<=\d)\.(?=\d)", ",", line) for line in lines]
+    lines.append("")
+    if state["model"]:
+        trained = state["model"]["trained_through"] + HOUR
+        lines.append(f"Данные модели до {local_time(trained)}")
+    lines.append(f"🕒 Сводка за {local_time(quote.received_at)} · Минск")
     return "\n".join(lines)
+
+
+def local_time(ts):
+    return datetime.fromtimestamp(ts, timezone(timedelta(hours=3))).strftime("%d.%m %H:%M")
 
 
 def queue_report(db, state, rules, quote, main, missed=0, note=None):
@@ -112,8 +149,9 @@ def queue_report(db, state, rules, quote, main, missed=0, note=None):
     slot = quote.received_at // interval * interval
     previous_slot = state.get("last_periodic_slot")
     due = previous_slot is None or slot > previous_slot
-    if not (due or missed or note or main["trade"] or main.get("new_halt")):
+    if not (state.get("report_version") != 2 or due or missed or note or main["trade"] or main.get("new_halt")):
         return False
+    state["report_version"] = 2
     message = report(state, main, quote, rules, missed, note)
     db.execute("INSERT INTO outbox VALUES (?, ?)", (quote.received_at, message))
     if due:
@@ -149,7 +187,10 @@ def run_tick(db, rules, bars, quote, asset="BTC"):
             if launch:
                 record_experiments(db, state, bars, quote, rules)
             note = "запущены виртуальные эксперименты" if launch else None
-            if queue_report(db, state, rules, quote, {"trade": None}, note=note):
+            last = db.execute("SELECT body FROM decisions WHERE ts=? AND arm='active'", (previous,)).fetchone()
+            previous_decision = json.loads(last["body"]) if last else {}
+            reason = previous_decision.get("reason") if not previous_decision.get("trade") else None
+            if queue_report(db, state, rules, quote, {"trade": None, "reason": reason}, note=note):
                 save_state(db, state)
             print("Эта свеча уже обработана.")
             return

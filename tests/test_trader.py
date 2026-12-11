@@ -38,6 +38,33 @@ class TraderTest(unittest.TestCase):
         self.assertEqual(select_strategy(scores), "wait")
         self.assertEqual(select_strategy({**scores, "reverse": [0.02]*3}), "reverse")
 
+    def test_missed_exit_keeps_the_opening_strategy(self):
+        state = {}
+        experiment_tick(state, bars(5), Quote(100, 100, 5*HOUR), RULES)
+        lab = state["lab"]
+        lab["scores"] = {"trend": [-0.01]*3, "reverse": [0.02]*3}
+        closed, _ = experiment_tick(state, bars(11), Quote(100, 100, 11*HOUR), RULES)
+        self.assertIn("pnl", closed["learn"]["trade"])
+        self.assertEqual(closed["learn"]["strategy"], "trend")
+        opened, _ = experiment_tick(state, bars(12), Quote(100, 100, 12*HOUR), RULES)
+        self.assertEqual(opened["learn"]["strategy"], "reverse")
+        self.assertIsNotNone(opened["learn"]["trade"])
+
+    def test_halted_rule_cannot_win_with_stale_profits(self):
+        state = {}
+        experiment_tick(state, bars(4), Quote(100, 100, 4*HOUR), RULES)
+        lab = state["lab"]
+        lab["scores"] = {"trend": [-0.01]*3, "reverse": [0.02]*3}
+        lab["wallets"]["reverse"]["halted"] = True
+        decisions, _ = experiment_tick(state, bars(5), Quote(100, 100, 5*HOUR), RULES)
+        self.assertEqual(decisions["learn"]["strategy"], "wait")
+        self.assertIsNone(decisions["learn"]["trade"])
+
+    def test_minimum_training_interval_has_enough_labels(self):
+        with self.assertRaises(ValueError):
+            replace(RULES, train_hours=300)
+        self.assertEqual(fit(bars(400), 304)["examples"], 300)
+
     def test_eth_separate_journal(self):
         db = connect(Path(":memory:"))
         with contextlib.redirect_stdout(io.StringIO()):
@@ -133,7 +160,7 @@ class TraderTest(unittest.TestCase):
                 stamps = db.execute("SELECT ts FROM decisions WHERE arm='active' ORDER BY ts").fetchall()
                 self.assertEqual([row[0] for row in stamps], [399 * HOUR, 402 * HOUR])
                 latest = db.execute("SELECT body FROM outbox ORDER BY ts DESC LIMIT 1").fetchone()[0]
-                self.assertIn("Пропущено запусков по свечам: 2", latest)
+                self.assertIn("Пропущено часов · 2", latest)
             finally:
                 db.close()
 
@@ -169,7 +196,10 @@ class TraderTest(unittest.TestCase):
                 run_tick(db, RULES, history, Quote(140, 141, start + 36 * 60))
                 reports = db.execute("SELECT ts, body FROM outbox ORDER BY ts").fetchall()
                 self.assertEqual([row["ts"] for row in reports], [start + 120, start + 31 * 60])
-                self.assertIn("Новой свечи пока нет", reports[1]["body"])
+                self.assertIn("Основной счёт", reports[1]["body"])
+                self.assertIn("Эксперименты", reports[1]["body"])
+                self.assertTrue(reports[1]["body"].endswith("19:31 · Минск"))
+                self.assertNotIn("UTC", reports[1]["body"])
                 self.assertEqual(db.execute("SELECT count(*) FROM decisions WHERE arm='active'").fetchone()[0], 1)
             finally:
                 db.close()

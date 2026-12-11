@@ -7,13 +7,13 @@ from .engine import account, decide
 from .market import HOUR
 
 
-NAMES = {"trend": "По тренду", "reverse": "Против тренда", "learn": "С опытом"}
+NAMES = {"trend": "По тренду", "reverse": "Против тренда", "learn": "С учётом опыта"}
 
 
 def select_strategy(scores):
     eligible = {key: mean(values) for key, values in scores.items() if len(values) >= 3}
     if not eligible:
-        return "trend"
+        return next(iter(scores), "wait")
     best = max(eligible, key=eligible.get)
     return best if eligible[best] > 0 else "wait"
 
@@ -29,11 +29,15 @@ def experiment_tick(state, bars, quote, rules):
     settings = replace(rules, allocation=min(rules.allocation, 0.05))
     ts = bars[-1].ts
     ready = len(bars) >= 5 and ts - bars[-5].ts == 4 * HOUR
-    can_enter = ready and ts >= lab["next_entry"]
+    # A missed exit must settle before another comparison can start.
+    flat = all(not wallet["qty"] for wallet in lab["wallets"].values())
+    can_enter = ready and flat and ts >= lab["next_entry"]
     move = bars[-1].close / bars[-5].close - 1 if ready else 0
     trend = 1 if move > 0 else -1
     directions = {"trend": trend, "reverse": -trend, "wait": 0}
-    choice = select_strategy(lab["scores"])
+    available = {key: scores for key, scores in lab["scores"].items()
+                 if not lab["wallets"][key]["halted"]}
+    choice = select_strategy(available)
     if can_enter and move:
         lab["next_entry"] = ts + 5 * HOUR
         lab["choice"] = choice
@@ -49,7 +53,7 @@ def experiment_tick(state, bars, quote, rules):
         trade = decision["trade"]
         if not wallet["halted"]:
             if trade:
-                decision["reason"] = "выход через четыре часа" if close else "проверка гипотезы"
+                decision["reason"] = "завершение проверки" if close else "проверка гипотезы"
             elif not entry and not direction:
                 decision["reason"] = "нет прибыльного правила" if can_enter and move else "ожидание входа"
         if trade and "pnl" in trade and name in lab["scores"]:

@@ -38,6 +38,9 @@ while true; do
     fi
     remaining=$((next_cycle - SECONDS))
     if ((next_cycle >= deadline)); then
+        if ((shift_minutes <= 5)); then
+            exit "$result"
+        fi
         break
     fi
     if ((remaining > 0)); then
