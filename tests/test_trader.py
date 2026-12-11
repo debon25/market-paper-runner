@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from trader.__main__ import ROOT, connect, notify, run_tick
 from trader.engine import Quote, Rules, account, decide, equity, trial_choice
+from trader.experiments import experiment_tick, select_strategy
 from trader.market import HOUR, Bar
 from trader.model import fit
 
@@ -23,6 +24,31 @@ def bars(count):
 
 
 class TraderTest(unittest.TestCase):
+    def test_lab_learns_from_closed_trades(self):
+        state = {}
+        for i in range(15):
+            rows = [Bar(j*HOUR, 100+j, 100+j, 50) for j in range(i, i+5)]
+            results, _ = experiment_tick(state, rows, Quote(100, 100, rows[-1].ts+HOUR), RULES)
+            if i == 0:
+                self.assertEqual(results["trend"]["action"], "buy")
+                self.assertEqual(results["reverse"]["action"], "sell")
+                self.assertEqual(state["lab"]["scores"]["trend"], [])
+        scores = state["lab"]["scores"]
+        self.assertTrue(all(len(v)==3 and max(v)<0 for v in scores.values()))
+        self.assertEqual(select_strategy(scores), "wait")
+        self.assertEqual(select_strategy({**scores, "reverse": [0.02]*3}), "reverse")
+
+    def test_eth_separate_journal(self):
+        db = connect(Path(":memory:"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(2):
+                run_tick(db, RULES, bars(600), Quote(150, 151, 600*HOUR), "ETH")
+        self.assertEqual(db.execute("SELECT count(*) FROM decisions").fetchone()[0], 4)
+        self.assertIn("ETH/USD", db.execute("SELECT * FROM outbox").fetchone()[1])
+        with self.assertRaises(ValueError):
+            run_tick(db, RULES, bars(600), Quote(150, 151, 600*HOUR), "BTC")
+        db.close()
+
     def test_virtual_fill_and_halt_after_gap(self):
         wallet = account(1000)
         buy = decide(wallet, 0.02, Quote(99.9, 100, HOUR), RULES, 0)
@@ -104,7 +130,7 @@ class TraderTest(unittest.TestCase):
             try:
                 run_tick(db, RULES, bars(400), Quote(140, 141, 400 * HOUR))
                 run_tick(db, RULES, bars(403), Quote(140, 141, 403 * HOUR))
-                stamps = db.execute("SELECT ts FROM decisions ORDER BY ts").fetchall()
+                stamps = db.execute("SELECT ts FROM decisions WHERE arm='active' ORDER BY ts").fetchall()
                 self.assertEqual([row[0] for row in stamps], [399 * HOUR, 402 * HOUR])
                 latest = db.execute("SELECT body FROM outbox ORDER BY ts DESC LIMIT 1").fetchone()[0]
                 self.assertIn("Пропущено запусков по свечам: 2", latest)
@@ -144,7 +170,7 @@ class TraderTest(unittest.TestCase):
                 reports = db.execute("SELECT ts, body FROM outbox ORDER BY ts").fetchall()
                 self.assertEqual([row["ts"] for row in reports], [start + 120, start + 31 * 60])
                 self.assertIn("Новой свечи пока нет", reports[1]["body"])
-                self.assertEqual(db.execute("SELECT count(*) FROM decisions").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT count(*) FROM decisions WHERE arm='active'").fetchone()[0], 1)
             finally:
                 db.close()
 

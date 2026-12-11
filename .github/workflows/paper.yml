@@ -1,4 +1,4 @@
-name: Paper trader BTC/USD
+name: Paper trader BTC and ETH
 
 on:
   schedule:
@@ -52,6 +52,9 @@ jobs:
           git fetch --quiet --no-tags --depth=1 paper-store refs/heads/paper-state
           git rev-parse FETCH_HEAD > "$RUNNER_TEMP/paper-parent"
           git show FETCH_HEAD:paper.sqlite3 > "$PAPER_DB"
+          if git cat-file -e FETCH_HEAD:paper-ETH.sqlite3 2>/dev/null; then
+            git show FETCH_HEAD:paper-ETH.sqlite3 > "${PAPER_DB%.sqlite3}-ETH.sqlite3"
+          fi
       - name: Run market checks and Telegram reports
         env:
           PAPER_SHIFT_MINUTES: ${{ github.event_name == 'schedule' && '55' || format('{0}', inputs.shift_minutes) }}

@@ -62,13 +62,18 @@ def equity(wallet, quote, rules):
     return wallet["cash"] + wallet["qty"] * quote.sell(rules)
 
 
-def decide(wallet, forecast, quote, rules, ts):
+def decide(wallet, forecast, quote, rules, ts, *, probe_direction=None):
     value = equity(wallet, quote, rules)
     wallet["peak"] = max(value, wallet["peak"])
     wallet["drawdown"] = max(wallet["drawdown"], 1 - value / wallet["peak"])
     was_halted = wallet["halted"]
     wallet["halted"] |= wallet["drawdown"] >= rules.max_drawdown
     cost = math.log(quote.buy(rules) / quote.sell(rules))
+    direction = 0
+    if forecast is not None and abs(forecast) > cost:
+        direction = 1 if forecast > 0 else -1
+    if probe_direction is not None:
+        direction = probe_direction
     result = {"signal": forecast, "cost": cost, "action": "skip", "trade": None,
               "reason": "лимит просадки" if wallet["halted"] else "порог сигнала",
               "new_halt": wallet["halted"] and not was_halted}
@@ -87,10 +92,8 @@ def decide(wallet, forecast, quote, rules, ts):
             wallet.update(cash=value, qty=0.0, entry=None, closes=wallet["closes"] + 1)
         else:
             result["reason"] = "позиция остаётся открытой"
-    elif not wallet["halted"] and forecast is not None and (
-        forecast > cost or (rules.allow_short and forecast < -cost)
-    ):
-        side = "long" if forecast > 0 else "short"
+    elif not wallet["halted"] and (direction == 1 or (rules.allow_short and direction == -1)):
+        side = "long" if direction > 0 else "short"
         action = "buy" if side == "long" else "sell"
         fill = fill_price(quote, rules, action)
         budget = wallet["cash"] * rules.allocation

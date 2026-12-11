@@ -34,13 +34,16 @@ def kraken(method, **params):
     return next(value for key, value in body["result"].items() if key != "last")
 
 
-def live_market():
-    rows = kraken("OHLC", pair="XBTUSD", interval=60)
-    bid_ask = kraken("Ticker", pair="XBTUSD")
+PAIRS = {"BTC": "XBTUSD", "ETH": "ETHUSD"}
+
+
+def live_market(asset="BTC"):
+    rows = kraken("OHLC", pair=PAIRS[asset], interval=60)
+    bid_ask = kraken("Ticker", pair=PAIRS[asset])
     now = int(time.time())
     ask, bid = float(bid_ask["a"][0]), float(bid_ask["b"][0])
     if not 0 < bid <= ask < math.inf or (ask - bid) / bid > 0.02:
-        raise RuntimeError("Некорректный или слишком широкий спред BTC/USD")
+        raise RuntimeError(f"Некорректный или слишком широкий спред {asset}/USD")
     bars = sorted(
         (Bar(int(r[0]), float(r[1]), float(r[4]), float(r[6])) for r in rows[:-1]),
         key=lambda bar: bar.ts,

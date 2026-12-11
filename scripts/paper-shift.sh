@@ -8,18 +8,21 @@ if [[ ! "$shift_minutes" =~ ^(0|[1-9][0-9]?)$ ]] || ((shift_minutes > 55)); then
 fi
 
 run_cycle() {
-    local market_result=0 delivery_result=0
-    python3 -m trader --db "$PAPER_DB" tick >/dev/null || market_result=$?
-    if ((market_result == 0)); then
-        bash scripts/save-state.sh || return $?
-        echo "Market cycle succeeded."
-    else
-        echo "::warning::Market cycle failed. The next cycle will retry."
-    fi
-
-    python3 -m trader --db "$PAPER_DB" notify || delivery_result=$?
+    local asset failed=0
+    for asset in BTC ETH; do
+        if python3 -m trader --asset "$asset" --db "$PAPER_DB" tick >/dev/null; then
+            echo "$asset market cycle succeeded."
+        else
+            echo "::warning::$asset market cycle failed. The next cycle will retry."
+            failed=1
+        fi
+    done
     bash scripts/save-state.sh || return $?
-    return "$((market_result != 0 || delivery_result != 0))"
+    for asset in BTC ETH; do
+        python3 -m trader --asset "$asset" --db "$PAPER_DB" notify || failed=1
+    done
+    bash scripts/save-state.sh || return $?
+    return "$failed"
 }
 
 deadline=$((SECONDS + shift_minutes * 60))

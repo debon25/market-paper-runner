@@ -2,8 +2,15 @@
 set -euo pipefail
 
 parent_file="$RUNNER_TEMP/paper-parent"
-blob=$(git hash-object -w "$PAPER_DB")
-tree=$(printf '100644 blob %s\tpaper.sqlite3\n' "$blob" | git mktree)
+test -s "$PAPER_DB"
+tree=$(
+    for file in "$PAPER_DB" "${PAPER_DB%.sqlite3}-ETH.sqlite3"; do
+        if [[ -s "$file" ]]; then
+            blob=$(git hash-object -w "$file") || exit 1
+            printf '100644 blob %s\t%s\n' "$blob" "$(basename "$file")"
+        fi
+    done | git mktree
+)
 parent=()
 if [[ -f "$parent_file" ]]; then
     read -r previous < "$parent_file"
