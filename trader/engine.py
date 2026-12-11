@@ -158,37 +158,73 @@ def tick(state, bars, quote, rules, losses, outcomes=None):
         state["model"] = fit(bars, rules.train_hours)
     model = state["model"]
     main = decide(state["active"], predict(model, x), quote, rules, ts)
-    decisions = {"active": main}
-    note = None
-    # Freeze the incumbent. Evaluate two policies that retrain every hour
-    # on exactly the data available before each new forecast.
-    if state["trial"] and not state["trial"].get("rolling"):
-        state["trial"] = None
-    if model and outcomes:
-        market_model = fit(bars, rules.train_hours)
+    decisions, note = compare_models(state, bars, quote, rules, losses, outcomes)
+    return {"active": main, **decisions}, note
+
+
+ARMS = ("control", "market", "experience", "balanced", "daily", "risk", "adaptive")
+
+
+def risk_decision(wallet, signal, quote, rules, ts):
+    entry = wallet["entry"]
+    reason = None
+    if entry:
+        pnl = equity(wallet, quote, rules) - wallet["cash"] - entry["cost"]
+        if pnl <= -0.02 * entry["cost"]:
+            reason = "потеря от 2% суммы сделки"
+        elif ts - entry["ts"] >= HORIZON * HOUR:
+            reason = "истекли четыре часовые свечи"
+    elif ts < wallet.get("resume_at", 0):
+        reason = "пауза после убытка"
+    result = decide(wallet, 0 if reason else signal, quote, rules, ts)
+    result["signal"] = signal
+    if reason and not wallet["halted"]:
+        result["reason"] = reason
+    if result["trade"] and result["trade"].get("pnl", 0) < 0:
+        wallet["resume_at"] = ts + HORIZON * HOUR
+    return result
+
+
+def compare_models(state, bars, quote, rules, losses, outcomes):
+    ts = bars[-1].ts
+    x = features(bars, len(bars) - 1)
+    trial = state.get("trial")
+    if trial and set(trial["accounts"]) != set(ARMS):
+        state["previous_trial"] = trial
+        trial = state["trial"] = None
+    market = fit(bars, rules.train_hours)
+    if market and state.get("model"):
         experienced = fit(bars, rules.train_hours, losses, outcomes)
-        if market_model and experienced and experienced["outcomes"]:
-            models = {"control": model, "market": market_model, "experience": experienced}
-            if state["trial"] is None:
-                state["trial"] = {"start": ts, "observed": 0, "rolling": True,
-                                  "accounts": {key: account(rules.initial_usd) for key in models}}
-            state["trial"]["models"] = models
-    trial = state["trial"]
+        daily = trial["models"]["daily"] if trial else None
+        if not daily or ts - daily["trained_through"] >= 24 * HOUR:
+            daily = experienced
+        if trial is None:
+            trial = state["trial"] = {
+                "start": ts, "observed": 0, "started_at": quote.received_at,
+                "accounts": {key: account(rules.initial_usd) for key in ARMS},
+            }
+        trial["models"] = {
+            "control": state["model"], "market": market, "experience": experienced,
+            "balanced": fit(bars, rules.train_hours, outcomes=outcomes, equal=True),
+            "daily": daily, "risk": experienced,
+            "adaptive": fit(bars, rules.train_hours, losses, outcomes, adaptive=True),
+        }
+    decisions = {}
+    note = None
     if trial is not None:
-        trial["observed"] += int(x is not None and trial["models"]["market"]["trained_through"] == ts)
+        trial["observed"] += int(x is not None and market is not None)
         trial["last"] = {}
         for key, wallet in trial["accounts"].items():
-            decision = decide(wallet, predict(trial["models"][key], x), quote, rules, ts)
+            policy = risk_decision if key == "risk" else decide
+            decision = policy(wallet, predict(trial["models"][key], x), quote, rules, ts)
             decisions[key] = decision
             trial["last"][key] = decision["equity"]
         winner, note = trial_choice(trial, ts, rules)
         if note:
             state["last_trial_end"] = ts
-            state["last_trial"] = {"start": trial["start"], "observed": trial["observed"],
-                                   "last": trial["last"], "winner": winner, "note": note,
+            state["last_trial"] = {**trial, "winner": winner, "note": note,
                                    "promoted": bool(winner and rules.auto_promote and not state["active"]["halted"])}
-            if winner and rules.auto_promote and not state["active"]["halted"]:
+            if state["last_trial"]["promoted"]:
                 state["model"] = trial["models"][winner]
-                note += f", со следующей свечи активна версия «{winner}»"
             state["trial"] = None
     return decisions, note

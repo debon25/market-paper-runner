@@ -20,7 +20,17 @@ def features(bars, i):
     return [1.0, *(max(-4.0, min(4.0, v)) for v in (*moves, vol / 0.01, relative_volume))]
 
 
-def fit(bars, hours, losses=(), outcomes=None):
+def regime_features(x):
+    """Interactions of short momentum with daily trend and recent volatility."""
+    if x is None:
+        return None
+    daily, volatility = x[4], x[5]
+    trend = 1 if daily > 0.5 else -1 if daily < -0.5 else 0
+    turbulent = int(volatility >= 1.0)
+    return x + [trend, turbulent, trend * x[1], turbulent * x[2], abs(trend) * x[2]]
+
+
+def fit(bars, hours, losses=(), outcomes=None, *, equal=False, adaptive=False):
     outcomes = outcomes or {}
     used = lab_used = 0
     examples = []
@@ -31,6 +41,8 @@ def fit(bars, hours, losses=(), outcomes=None):
         x = features(bars, i)
         if x is None or end.ts - bars[i].ts != HORIZON * HOUR:
             continue
+        if adaptive:
+            x = regime_features(x)
         valid_times.add(bars[i].ts)
         y = math.log(end.close / bars[i].close)
         weight = 2 if bars[i].ts in loss_times else 1
@@ -47,6 +59,8 @@ def fit(bars, hours, losses=(), outcomes=None):
                 # adaptive copy must never count as three independent labels.
                 worst = min(t["return"] for t in outcome["lab"].values())
                 weight += 0.5 + min(1.0, max(0.0, -worst) / 0.03)
+        if equal:
+            weight = 1
         examples.append((x, max(-0.15, min(y, 0.15)), weight))
     if len(examples) < MIN_EXAMPLES:
         return None
@@ -71,6 +85,7 @@ def fit(bars, hours, losses=(), outcomes=None):
         "examples": len(examples),
         "loss_examples": len(loss_times & valid_times),
         "outcomes": used, "lab_examples": lab_used,
+        "adaptive": adaptive, "equal": equal,
         "coef": coef,
     }
 
@@ -78,7 +93,9 @@ def fit(bars, hours, losses=(), outcomes=None):
 def predict(model, x):
     if model is None or x is None:
         return None
-    return sum(a * b for a, b in zip(model["coef"], x))
+    if model.get("adaptive"):
+        x = regime_features(x)
+    return sum(a * b for a, b in zip(model["coef"], x, strict=True))
 
 
 def model_date(model):

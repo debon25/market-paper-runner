@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from .engine import Quote, Rules, account, decide, equity, tick
+from .engine import ARMS, Quote, Rules, account, compare_models, decide, equity, tick
 from .experiments import NAMES, experiment_tick
 from .learning import comparison, learning_window, settle
 from .market import HOUR, PAIRS, Bar, live_market, read_csv
@@ -19,8 +19,11 @@ from .model import features, fit, predict
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LABELS = {"active": "основная", "control": "текущая", "market": "свежий рынок",
-          "experience": "с опытом"}
+LABELS = {
+    "control": "A · Контроль", "market": "B · По рынку", "experience": "C · С опытом",
+    "balanced": "D · Равные веса", "daily": "E · Раз в сутки",
+    "risk": "F · Ограничение потерь", "adaptive": "G · Режим рынка",
+}
 
 
 def connect(path):
@@ -68,46 +71,54 @@ def position(wallet):
     return "🟢 на рост" if wallet["qty"] > 0 else "🔴 на падение"
 
 
-def training_report(state, rules):
+def training_report(state, rules, quote):
     stats = state.get("learning", {})
     lines = ["", "🧠 Обучение основной модели"]
-    if not stats.get("hours"):
-        return lines + ["Жду первые результаты за четыре часа.",
-                        "Пока рано судить об улучшении."]
-    lines.append(f"Проверено решений · {stats['hours']} × 3 варианта")
-    lines.append(f"При ожидании можно было заработать в {stats['missed']} из {stats['waited']} случаев."
-                 if stats["waited"] else "Ожиданий для оценки пока нет.")
-    lines.append(f"Разобрано учебных сделок · {stats['lab']}")
-    timing = stats["timing"]
-    if sum(timing.values()):
-        lines.append(f"Лучший вход · раньше {timing['earlier']} / вовремя {timing['same']} / позже {timing['later']}")
-    acc = stats.get("accuracy", {})
+    if stats.get("hours"):
+        lines.append(f"Проверено решений · {stats['hours']} × 3 варианта")
+        if stats["waited"]:
+            lines.append(f"При ожидании можно было заработать в {stats['missed']} из {stats['waited']} случаев.")
+        lines.append(f"Разобрано учебных сделок · {stats['lab']}")
+        timing = stats["timing"]
+        if sum(timing.values()):
+            lines.append(f"Лучший вход · раньше {timing['earlier']} / вовремя {timing['same']} / позже {timing['later']}")
+        acc = stats.get("accuracy", {})
+        if acc.get("count"):
+            lines.append(f"Средняя ошибка прогноза за {acc['count']} сравнений")
+            lines.append(f"A {acc['control']:.2%} · C {acc['experience']:.2%}")
+    else:
+        lines.append("Жду первые результаты за четыре часа.")
     last = state.get("last_trial")
     trial = state.get("trial") or last
-    if trial and "experience" in trial["last"]:
-        lines.append(f"В обучении · {stats.get('used', 0)} примеров из журнала")
-        lines.append(f"Проверка · {trial['observed']} из {rules.trial_hours} ч")
-        lines.append("Доходность с начала проверки")
-        for key, amount in trial["last"].items():
-            lines.append(f"{LABELS[key].capitalize()} · {amount / rules.initial_usd - 1:+.2%}")
-        if acc.get("count"):
-            lines.append(f"Средняя ошибка прогноза (сравнений {acc['count']})")
-            lines.append(f"Текущая {acc['control']:.2%} · с опытом {acc['experience']:.2%}")
-        diff = (trial["last"]["experience"] - trial["last"]["control"]) / rules.initial_usd
-        if abs(diff) < 0.00005:
-            lines.append("Пока доходность одинаковая.")
-        else:
-            lines.append(f"С опытом пока {'лучше' if diff > 0 else 'хуже'} на {abs(diff)*100:.2f} п. п.")
+    if not trial or "accounts" not in trial:
+        return lines + ["Для сравнения пока не хватает данных."]
+    lines += ["", f"📊 7 моделей · {trial['observed']} из {rules.trial_hours} ч",
+              f"Старт у каждой · {money(rules.initial_usd)}",
+              "Доходность с расходами · закрыто сделок"]
+    returns = {}
+    for key in ARMS:
+        wallet = trial["accounts"][key]
+        value = equity(wallet, quote, rules) if state.get("trial") else trial["last"][key]
+        returns[key] = value / rules.initial_usd - 1
+        status = " ⛔" if wallet["halted"] else " 🟢" if wallet["qty"] > 0 else " 🔴" if wallet["qty"] < 0 else ""
+        lines.append(f"{LABELS[key]} · {returns[key]:+.2%} · {wallet['closes']}{status}")
+    if any(w["qty"] for w in trial["accounts"].values()):
+        lines.append("🟢 открыта на рост · 🔴 на падение")
+    diff = returns["experience"] - returns["control"]
+    if abs(diff) < 0.00005:
+        lines.append("У A и C пока одинаковый результат.")
+    else:
+        lines.append(f"C {'впереди' if diff > 0 else 'позади'} A на {abs(diff)*100:.2f} п. п.")
     if last:
         if state.get("trial") and "experience" in last["last"]:
             gap = (last["last"]["experience"] - last["last"]["control"]) / rules.initial_usd
-            lines.append(f"Прошлая проверка · разница с опытом {gap*100:+.2f} п. п.")
+            lines.append(f"В прошлом сравнении C относительно A · {gap*100:+.2f} п. п.")
         if last.get("promoted"):
-            lines.append(f"✅ Прошлую проверку выиграла версия «{LABELS[last['winner']]}». Она включена.")
+            lines.append(f"✅ Включена версия «{LABELS[last['winner']]}».")
         else:
-            lines.append("По итогам проверки оставили прежнюю модель.")
-    elif trial:
-        lines.append("Улучшение ещё не подтверждено.")
+            lines.append("После прошлой проверки основную модель сохранили.")
+    else:
+        lines.append("Итоги подведём после проверки.")
     return lines
 
 
@@ -169,7 +180,7 @@ def report(state, main, quote, rules, missed, note):
             selected = NAMES.get(lab["choice"], "пропустить вход")
             lines.append(f"Последний выбор · {selected.lower()}")
         lines.append("Проценты учитывают расходы и открытые сделки.")
-    lines.extend(training_report(state, rules))
+    lines.extend(training_report(state, rules, quote))
     if note and not state.get("last_trial"):
         lines.append(note.capitalize() + ".")
     lines = [re.sub(r"(?<=\d)\.(?=\d)", ",", line) for line in lines]
@@ -190,9 +201,9 @@ def queue_report(db, state, rules, quote, main, missed=0, note=None):
     slot = quote.received_at // interval * interval
     previous_slot = state.get("last_periodic_slot")
     due = previous_slot is None or slot > previous_slot
-    if not (state.get("report_version") != 3 or due or missed or note or main["trade"] or main.get("new_halt")):
+    if not (state.get("report_version") != 4 or due or missed or note or main["trade"] or main.get("new_halt")):
         return False
-    state["report_version"] = 3
+    state["report_version"] = 4
     message = report(state, main, quote, rules, missed, note)
     db.execute("INSERT INTO outbox VALUES (?, ?)", (quote.received_at, message))
     if due:
@@ -212,6 +223,17 @@ def record_experiments(db, state, history, quote, rules):
     return experiments
 
 
+def recent_losses(db, ts, rules):
+    losses = []
+    for row in db.execute("SELECT body FROM decisions WHERE arm='active' AND ts >= ?",
+                          (ts - rules.train_hours * HOUR,)):
+        decision = json.loads(row["body"])
+        trade = decision["trade"]
+        if trade and trade.get("pnl", 0) < 0:
+            losses.append(trade["entry_ts"])
+    return losses
+
+
 def run_tick(db, rules, bars, quote, asset="BTC"):
     ts = bars[-1].ts
     db.execute("BEGIN IMMEDIATE")
@@ -229,6 +251,15 @@ def run_tick(db, rules, bars, quote, asset="BTC"):
             if launch:
                 record_experiments(db, state, bars, quote, rules)
             note = "запущены виртуальные эксперименты" if launch else None
+            # Upgrade an existing journal without replaying the main or lab orders.
+            if (ts == previous and state.get("report_version") != 4 and not state.get("trial")
+                    and not db.execute("SELECT 1 FROM decisions WHERE ts=? AND arm='control'",
+                                       (ts,)).fetchone()):
+                outcomes = learning_window(db, state, ts, rules)
+                decisions, note = compare_models(state, bars, quote, rules, recent_losses(db, ts, rules), outcomes)
+                trial = state["trial"] or state.get("last_trial")
+                for arm, decision in decisions.items():
+                    journal(db, ts, arm, quote, decision, trial["models"][arm], rules)
             last = db.execute("SELECT body FROM decisions WHERE ts=? AND arm='active'", (previous,)).fetchone()
             previous_decision = json.loads(last["body"]) if last else {}
             reason = previous_decision.get("reason") if not previous_decision.get("trade") else None
@@ -244,20 +275,13 @@ def run_tick(db, rules, bars, quote, asset="BTC"):
         save_bars(db, bars)
         history = [Bar(*row) for row in db.execute("SELECT * FROM bars WHERE ts BETWEEN ? AND ? ORDER BY ts",
                                                   (ts - (rules.train_hours + 30) * HOUR, ts))]
-        losses = []
-        for row in db.execute("SELECT body FROM decisions WHERE arm='active' AND ts >= ?",
-                              (ts - rules.train_hours * HOUR,)):
-            decision = json.loads(row["body"])
-            trade = decision["trade"]
-            if trade and trade.get("pnl", 0) < 0:
-                losses.append(trade["entry_ts"])
-        existing_trial = state.get("trial")
+        losses = recent_losses(db, ts, rules)
         old_model = state.get("model")
         experiments = record_experiments(db, state, history, quote, rules)
         settle(db, ts, quote, rules, experiments)
         outcomes = learning_window(db, state, ts, rules)
         decisions, note = tick(state, history, quote, rules, losses, outcomes)
-        trial = state["trial"] or existing_trial or {}
+        trial = state["trial"] or (state.get("last_trial") if note else None) or {}
         models = trial.get("models", {})
         if trial:
             state["learning"]["accuracy"] = comparison(outcomes, trial["start"])

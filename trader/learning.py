@@ -10,7 +10,7 @@ from .model import HORIZON
 def settle(db, ts, quote, rules, experiments):
     start = ts - HORIZON * HOUR
     rows = {r["arm"]: r for r in db.execute(
-        "SELECT * FROM decisions WHERE ts=? AND arm IN ('active','experience','control','market')",
+        "SELECT * FROM decisions WHERE ts=? AND arm NOT LIKE 'lab_%'",
         (start,))}
     if "active" not in rows:
         return
@@ -34,7 +34,7 @@ def settle(db, ts, quote, rules, experiments):
     errors = {}
     for key, record in rows.items():
         signal = json.loads(record["body"])["signal"]
-        if signal is not None:
+        if signal is not None and record["quote_time"] == entry.received_at:
             errors[key] = abs(signal - move)
     lab = {}
     for key, decision in experiments.items():

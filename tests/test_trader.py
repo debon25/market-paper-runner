@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from trader.__main__ import ROOT, connect, notify, run_tick
-from trader.engine import Quote, Rules, account, decide, equity, trial_choice
+from trader.engine import ARMS, compare_models, risk_decision, Quote, Rules, account, decide, equity, trial_choice
 from trader.experiments import experiment_tick, select_strategy
 from trader.market import HOUR, Bar
 from trader.model import fit
@@ -92,10 +92,10 @@ class TraderTest(unittest.TestCase):
         s = step(5, 95)
         self.assertEqual(s["trial"]["models"]["experience"]["outcomes"], 2)
         self.assertEqual(s["model"], first["control"])
-        self.assertEqual(s["learning"]["accuracy"]["count"], 0)
+        self.assertEqual(s["learning"]["accuracy"]["count"], 2)
         for i in range(6, 9):
             s = step(i, 100)
-        self.assertEqual(s["learning"]["accuracy"]["count"], 1)
+        self.assertEqual(s["learning"]["accuracy"]["count"], 5)
         self.assertEqual(s["learning"]["missed"], 3)
         self.assertIn("Обучение основной модели", db.execute(
             "SELECT body FROM outbox ORDER BY ts DESC LIMIT 1").fetchone()[0])
@@ -143,12 +143,71 @@ class TraderTest(unittest.TestCase):
         self.assertLess(result["returns"]["short"], 0)
         self.assertFalse(result["missed"])
 
+    def test_all_seven_start_together_and_daily_refreshes_only_after_24_hours(self):
+        state = {"model": fit(bars(400), 400)}
+        for i in [0, 1, 23, 24]:
+            history = bars(400+i)
+            result, _ = compare_models(state, history, Quote(140, 140, (400+i)*HOUR),
+                                       RULES, [], {})
+            trial = state["trial"]
+            self.assertEqual(tuple(result), ARMS)
+            self.assertEqual(len({id(w) for w in trial["accounts"].values()}), 7)
+            models = trial["models"]
+            self.assertEqual(models["daily"]["trained_through"], (399+24*(i//24))*HOUR)
+            self.assertEqual(models["control"]["trained_through"], 399*HOUR)
+            self.assertEqual(models["market"]["trained_through"], (399+i)*HOUR)
+            self.assertNotEqual(result["adaptive"]["signal"], result["experience"]["signal"])
+            self.assertEqual(result["risk"]["signal"], result["experience"]["signal"])
+
+    def test_balanced_does_not_overweight_missed_entries(self):
+        sample = bars(400)
+        event = {"move": 0.1, "best": "long", "lab": {}, "missed": False}
+        outcomes = {sample[300].ts: event}
+        normal = fit(sample, 400, outcomes=outcomes)
+        equal = fit(sample, 400, outcomes=outcomes, equal=True)
+        event["missed"] = True
+        self.assertEqual(equal, fit(sample, 400, outcomes=outcomes, equal=True))
+        self.assertNotEqual(normal, fit(sample, 400, outcomes=outcomes))
+
+    def test_risk_exit_and_cooldown(self):
+        w = account(1000)
+        risk_decision(w, .03, Quote(100, 100, HOUR), RULES, 0)
+        exit_ = risk_decision(w, .03, Quote(96, 96, 2*HOUR), RULES, HOUR)
+        self.assertLess(exit_["trade"]["pnl"], -5)
+        self.assertIsNone(risk_decision(w, .03, Quote(97, 97, 4*HOUR), RULES, 3*HOUR)["trade"])
+        self.assertEqual(risk_decision(w, -.03, Quote(97, 97, 6*HOUR), RULES, 5*HOUR)["action"], "sell")
+        self.assertGreater(risk_decision(w, -.03, Quote(92, 92, 10*HOUR), RULES, 9*HOUR)["trade"]["pnl"], 0)
+
+    def test_upgrade_does_not_repeat_existing_orders(self):
+        db = connect(Path(":memory:"))
+        self.addCleanup(db.close)
+        with contextlib.redirect_stdout(io.StringIO()):
+            history = bars(400)
+            run_tick(db, RULES, history, Quote(140,140,400*HOUR))
+            before = json.loads(db.execute("SELECT body FROM state").fetchone()[0])
+            before.update(report_version=3, trial=None)
+            with db:
+                db.execute("DELETE FROM outbox")
+                db.execute("DELETE FROM decisions WHERE arm!='active' AND arm NOT LIKE 'lab_%'")
+                db.execute("UPDATE state SET body=?", (json.dumps(before),))
+            for _ in range(2):
+                run_tick(db, RULES, history, Quote(141,141,400*HOUR+300))
+        after = json.loads(db.execute("SELECT body FROM state").fetchone()[0])
+        self.assertEqual(after["lab"],before["lab"])
+        self.assertEqual(after["active"],before["active"])
+        self.assertEqual(after["trial"]["observed"],1)
+        reports = db.execute("SELECT body FROM outbox").fetchall()
+        self.assertEqual(len(reports),1)
+        for letter in "ABCDEFG":
+            self.assertIn(letter+" · ", reports[0][0])
+        self.assertLess(len(reports[0][0]),4096)
+
     def test_eth_separate_journal(self):
         db = connect(Path(":memory:"))
         with contextlib.redirect_stdout(io.StringIO()):
             for _ in range(2):
                 run_tick(db, RULES, bars(600), Quote(150, 151, 600*HOUR), "ETH")
-        self.assertEqual(db.execute("SELECT count(*) FROM decisions").fetchone()[0], 4)
+        self.assertEqual(db.execute("SELECT count(*) FROM decisions").fetchone()[0], 11)
         self.assertIn("ETH/USD", db.execute("SELECT * FROM outbox").fetchone()[1])
         with self.assertRaises(ValueError):
             run_tick(db, RULES, bars(600), Quote(150, 151, 600*HOUR), "BTC")
