@@ -1,0 +1,62 @@
+name: Paper trader BTC/USD
+
+on:
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paper-trader-state
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    if: github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.PAPER_RUN_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set state path
+        run: printf 'PAPER_DB=%s/paper.sqlite3\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Restore SQLite
+        env:
+          PAPER_STORE: ${{ vars.PAPER_STORE }}
+          PAPER_STORE_KEY: ${{ secrets.PAPER_STORE_KEY }}
+        run: |
+          test -n "$PAPER_STORE_KEY"
+          [[ "$PAPER_STORE" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
+          umask 077
+          printf '%s\n' "$PAPER_STORE_KEY" > "$RUNNER_TEMP/paper-key"
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/paper-known-hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/paper-key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/paper-known-hosts"
+          printf 'GIT_SSH_COMMAND=%s\n' "$GIT_SSH_COMMAND" >> "$GITHUB_ENV"
+          git remote add paper-store "git@github.com:$PAPER_STORE.git"
+          git fetch --quiet --no-tags --depth=1 paper-store refs/heads/paper-state
+          git rev-parse FETCH_HEAD > "$RUNNER_TEMP/paper-parent"
+          git show FETCH_HEAD:paper.sqlite3 > "$PAPER_DB"
+      - name: Run paper trader
+        run: |
+          python3 -m trader --db "$PAPER_DB" tick >/dev/null
+          echo 'Market cycle succeeded.'
+      - name: Save before notifications
+        run: bash scripts/save-state.sh
+      - name: Send Telegram reports
+        id: notify
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python3 -m trader --db "$PAPER_DB" notify
+      - name: Save Telegram delivery receipts
+        if: always() && !cancelled() && (steps.notify.outcome == 'success' || steps.notify.outcome == 'failure')
+        run: bash scripts/save-state.sh
+      - name: Remove temporary state key
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/paper-key"

@@ -1,0 +1,14 @@
+{
+  "initial_usd": 1000,
+  "allocation": 0.25,
+  "fee": 0.004,
+  "extra_slippage": 0.0005,
+  "max_drawdown": 0.10,
+  "train_hours": 1440,
+  "trial_hours": 336,
+  "trial_min_coverage": 0.85,
+  "trial_min_closes": 5,
+  "min_advantage": 0.0025,
+  "report_hours": 6,
+  "auto_promote": true
+}

@@ -1,0 +1,93 @@
+import contextlib
+import io
+import json
+import math
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from trader.__main__ import ROOT, connect, notify, run_tick
+from trader.engine import Quote, Rules, account, decide, trial_choice
+from trader.market import HOUR, Bar
+from trader.model import fit
+
+
+RULES = Rules(**json.loads((ROOT / "config.json").read_text(encoding="utf-8")))
+
+
+def bars(count):
+    return [Bar(i * HOUR, 100 + i / 10, 100 + i / 10 + math.sin(i), 50)
+            for i in range(count)]
+
+
+class TraderTest(unittest.TestCase):
+    def test_virtual_fill_and_halt_after_gap(self):
+        wallet = account(1000)
+        buy = decide(wallet, 0.02, Quote(99.9, 100, HOUR), RULES, 0)
+        self.assertEqual(buy["action"], "buy")
+        self.assertAlmostEqual(wallet["cash"], 750)
+        self.assertLess(buy["equity"], 1000)
+        sell = decide(wallet, 0.02, Quote(48, 49, 5 * HOUR), RULES, 4 * HOUR)
+        self.assertEqual(sell["action"], "sell")
+        self.assertAlmostEqual(sell["trade"]["pnl"], sell["equity"] - 1000)
+        self.assertTrue(sell["new_halt"])
+        self.assertEqual(decide(wallet, 0.1, Quote(50, 51, 6 * HOUR), RULES, 5 * HOUR)["action"], "skip")
+
+    def test_history_weight_uses_only_available_labels(self):
+        history = bars(400)
+        ordinary = fit(history, RULES.train_hours)
+        model = fit(history, RULES.train_hours, [history[40].ts, history[-1].ts])
+        self.assertEqual(model["loss_examples"], 1)
+        self.assertNotEqual(model["coef"], ordinary["coef"])
+
+    def test_candidate_requires_coverage_profit_and_risk(self):
+        rules = replace(RULES, trial_hours=10, trial_min_closes=2)
+        trial = {"start": 0, "observed": 10, "last": {"control": 1001, "market": 1008},
+                 "accounts": {"market": {**account(1000), "closes": 2}}}
+        self.assertIsNone(trial_choice(trial, 8 * HOUR, rules)[0])
+        self.assertEqual(trial_choice(trial, 9 * HOUR, rules)[0], "market")
+        for observed, value, halted in ((5, 1008, False), (10, 1002, False), (10, 1008, True)):
+            trial["observed"] = observed
+            trial["last"]["market"] = value
+            trial["accounts"]["market"]["halted"] = halted
+            self.assertIsNone(trial_choice(trial, 9 * HOUR, rules)[0])
+
+    def test_restart_skips_duplicates_and_never_backfills_orders(self):
+        with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(work) / "state.sqlite3"
+            db = connect(path)
+            run_tick(db, RULES, bars(400), Quote(139, 140, 400 * HOUR))
+            db.close()
+            db = connect(path)
+            try:
+                run_tick(db, RULES, bars(400), Quote(140, 141, 400 * HOUR))
+                run_tick(db, RULES, bars(403), Quote(140, 141, 403 * HOUR))
+                stamps = db.execute("SELECT ts FROM decisions ORDER BY ts").fetchall()
+                self.assertEqual([row[0] for row in stamps], [399 * HOUR, 402 * HOUR])
+                latest = db.execute("SELECT body FROM outbox ORDER BY ts DESC LIMIT 1").fetchone()[0]
+                self.assertIn("Пропущено запусков по свечам: 2", latest)
+            finally:
+                db.close()
+
+    def test_telegram_failure_preserves_pending_report(self):
+        with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(io.StringIO()):
+            db = connect(Path(work) / "state.sqlite3")
+            try:
+                with db:
+                    db.execute("INSERT INTO outbox VALUES (0, 'test')")
+                with patch.dict("os.environ", {"TG_TOKEN": "test", "TG_CHAT_ID": "1"}):
+                    with patch("trader.__main__.urlopen", side_effect=TimeoutError):
+                        with self.assertRaises(RuntimeError):
+                            notify(db)
+                    self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
+                    with patch("trader.__main__.urlopen", return_value=io.BytesIO(b'{"ok":true}')):
+                        notify(db)
+                    self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+            finally:
+                db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

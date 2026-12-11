@@ -1,0 +1,69 @@
+import math
+from datetime import datetime, timezone
+from statistics import mean
+
+from .market import HOUR
+
+
+HORIZON = 4
+MIN_EXAMPLES = 300
+
+
+def features(bars, i):
+    if i < 24 or bars[i].ts - bars[i - 24].ts != 24 * HOUR:
+        return None
+    price = bars[i].close
+    moves = [math.log(price / bars[i - n].close) / math.sqrt(n) / 0.01 for n in (1, 3, 12, 24)]
+    vol = mean(abs(math.log(bars[j].close / bars[j - 1].close)) for j in range(i - 11, i + 1))
+    volume = mean(bar.volume for bar in bars[i - 24:i])
+    relative_volume = math.log1p(bars[i].volume) - math.log1p(volume)
+    return [1.0, *(max(-4.0, min(4.0, v)) for v in (*moves, vol / 0.01, relative_volume))]
+
+
+def fit(bars, hours, losses=()):
+    examples = []
+    loss_times = set(losses)
+    for i in range(max(24, len(bars) - hours), len(bars) - HORIZON):
+        end = bars[i + HORIZON]
+        x = features(bars, i)
+        if x is None or end.ts - bars[i].ts != HORIZON * HOUR:
+            continue
+        y = math.log(end.close / bars[i].close)
+        weight = 2 if bars[i].ts in loss_times else 1
+        examples.append((x, max(-0.15, min(y, 0.15)), weight))
+    if len(examples) < MIN_EXAMPLES:
+        return None
+    n = len(examples[0][0])
+    total = sum(w for _, _, w in examples)
+    # Ridge regression with a fixed, bounded feature scale. The intercept is unpenalized.
+    gram = [[0.0] * n for _ in range(n)]
+    target = [0.0] * n
+    for x, y, weight in examples:
+        for j in range(n):
+            target[j] += weight * x[j] * y / total
+            for k in range(n):
+                gram[j][k] += weight * x[j] * x[k] / total
+    for j in range(1, n):
+        gram[j][j] += 0.18
+    coef = [0.0] * n
+    for _ in range(30):
+        for j in range(n):
+            coef[j] = (target[j] - sum(gram[j][k] * coef[k] for k in range(n) if k != j)) / gram[j][j]
+    return {
+        "trained_through": bars[-1].ts,
+        "examples": len(examples),
+        "loss_examples": sum(w == 2 for _, _, w in examples),
+        "coef": coef,
+    }
+
+
+def predict(model, x):
+    if model is None or x is None:
+        return None
+    return sum(a * b for a, b in zip(model["coef"], x))
+
+
+def model_date(model):
+    if model is None:
+        return "ожидание"
+    return datetime.fromtimestamp(model["trained_through"], timezone.utc).strftime("%d.%m %H:%M UTC")

@@ -1,0 +1,230 @@
+import argparse
+import json
+import os
+import sqlite3
+import time
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from .engine import Quote, Rules, account, decide, equity, tick
+from .market import HOUR, Bar, live_market, read_csv
+from .model import features, fit, model_date, predict
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LABELS = {"active": "основная", "control": "текущая", "market": "свежий рынок",
+          "experience": "рынок + свои сделки"}
+
+
+def connect(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS bars (
+            ts INTEGER PRIMARY KEY, open REAL, close REAL, volume REAL
+        );
+        CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT);
+        CREATE TABLE IF NOT EXISTS decisions (
+            ts INTEGER NOT NULL, arm TEXT NOT NULL, quote_time INTEGER NOT NULL,
+            bid REAL NOT NULL, ask REAL NOT NULL, body TEXT NOT NULL,
+            PRIMARY KEY(ts, arm)
+        );
+        CREATE TABLE IF NOT EXISTS outbox (ts INTEGER PRIMARY KEY, body TEXT NOT NULL);
+    """)
+    return db
+
+
+def save_bars(db, bars):
+    db.executemany("INSERT OR REPLACE INTO bars VALUES (?, ?, ?, ?)",
+                   ((b.ts, b.open, b.close, b.volume) for b in bars))
+
+
+def journal(db, ts, arm, quote, decision, model, rules):
+    body = {**decision, "model": model, "rules": asdict(rules)}
+    db.execute("INSERT INTO decisions VALUES (?, ?, ?, ?, ?, ?)",
+               (ts, arm, quote.received_at, quote.bid, quote.ask, json.dumps(body)))
+
+
+def report(state, main, quote, rules, ts, missed, note):
+    active = state["active"]
+    net = 100 * (main["equity"] / rules.initial_usd - 1)
+    passive = 100 * (state["hold_qty"] * quote.sell(rules) / rules.initial_usd - 1)
+    stamp = datetime.fromtimestamp(quote.received_at, timezone.utc).strftime("%d.%m %H:%M UTC")
+    lines = [
+        f"₿ BTC/USD · виртуальный счёт · {stamp}",
+        f"Портфель: ${main['equity']:,.2f} ({net:+.2f}%). Держать BTC: {passive:+.2f}%.",
+        f"Макс. просадка: {100 * active['drawdown']:.2f}%. Закрыто сделок: {active['closes']}.",
+        f"Активная модель, данные до {model_date(state['model'])}.",
+    ]
+    if main["trade"]:
+        side = "Покупка" if main["action"] == "buy" else "Продажа"
+        trade = main["trade"]
+        lines.append(f"{side}: {trade['qty']:.6f} BTC по ${trade['fill']:,.2f}, комиссия ${trade['fee']:.2f}.")
+        if "pnl" in trade:
+            lines.append(f"Итог этой сделки после комиссий: ${trade['pnl']:+.2f}.")
+    if active["halted"]:
+        lines.append("Новые входы остановлены лимитом просадки.")
+    if missed:
+        lines.append(f"Пропущено запусков по свечам: {missed}. Прошлые заявки не имитировались.")
+    trial = state["trial"] or (state.get("last_trial") if note else None)
+    if trial:
+        outcomes = ", ".join(f"{LABELS[key]} {100 * (value / rules.initial_usd - 1):+.2f}%"
+                             for key, value in trial["last"].items())
+        lines.append(f"Сравнение моделей, наблюдений {trial['observed']}/{rules.trial_hours}: {outcomes}.")
+    if note:
+        lines.append(note.capitalize() + ".")
+    return "\n".join(lines)
+
+
+def run_tick(db, rules, bars, quote):
+    ts = bars[-1].ts
+    db.execute("BEGIN IMMEDIATE")
+    with db:
+        row = db.execute("SELECT body FROM state WHERE id=1").fetchone()
+        state = json.loads(row["body"]) if row else {}
+        previous = state.get("last_ts")
+        if previous is not None and ts <= previous:
+            print("Эта свеча уже обработана.")
+            return
+        if row and state["rules"]["initial_usd"] != rules.initial_usd:
+            raise ValueError("Для другого стартового капитала нужен отдельный файл состояния")
+        if row and state["rules"] != asdict(rules):
+            trial_rules = {k: v for k, v in asdict(rules).items() if k != "report_hours"}
+            if any(state["rules"][key] != value for key, value in trial_rules.items()):
+                state["trial"] = None
+                state["last_trial_end"] = ts - HOUR * 24
+        save_bars(db, bars)
+        history = [Bar(*row) for row in db.execute("SELECT * FROM bars WHERE ts BETWEEN ? AND ? ORDER BY ts",
+                                                  (ts - (rules.train_hours + 30) * HOUR, ts))]
+        losses = []
+        for row in db.execute("SELECT body FROM decisions WHERE arm='active' AND ts >= ?",
+                              (ts - rules.train_hours * HOUR,)):
+            decision = json.loads(row["body"])
+            if decision["action"] == "sell" and decision["trade"]["pnl"] < 0:
+                losses.append(decision["trade"]["entry_ts"])
+        existing_trial = state.get("trial")
+        old_model = state.get("model")
+        decisions, note = tick(state, history, quote, rules, losses)
+        models = (existing_trial or state["trial"] or {}).get("models", {})
+        for arm, decision in decisions.items():
+            used = (old_model or state["model"]) if arm == "active" else models.get(arm)
+            journal(db, ts, arm, quote, decision, used, rules)
+        main = decisions["active"]
+        skipped = max(0, (ts - previous) // HOUR - 1) if previous is not None else 0
+        if (note or main["trade"] or main["new_halt"] or skipped
+                or ts - state.get("last_report", 0) >= rules.report_hours * HOUR):
+            message = report(state, main, quote, rules, ts, skipped, note)
+            db.execute("INSERT INTO outbox VALUES (?, ?)", (ts, message))
+            state["last_report"] = ts
+            print(message)
+        else:
+            print(f"Свеча {ts}: {main['action']}, портфель ${main['equity']:.2f}.")
+        state.update(last_ts=ts, rules=asdict(rules))
+        db.execute("INSERT OR REPLACE INTO state VALUES (1, ?)", (json.dumps(state),))
+
+
+def notify(db):
+    token = os.environ.get("TG_TOKEN")
+    chat_id = os.environ.get("TG_CHAT_ID")
+    if not token or not chat_id:
+        print("Telegram ещё не настроен. Отчёты сохранены в журнале.")
+        return
+    if not all(char.isascii() and (char.isalnum() or char in ":_-") for char in token):
+        raise ValueError("Недопустимый формат TG_TOKEN")
+    # Limit how much old reporting can be sent in a run after an outage.
+    pending = db.execute("SELECT ts, body FROM outbox ORDER BY ts LIMIT 3").fetchall()
+    for row in pending:
+        request = Request(f"https://api.telegram.org/bot{token}/sendMessage",
+                          data=urlencode({"chat_id": chat_id, "text": row["body"]}).encode())
+        try:
+            with urlopen(request, timeout=8) as response:
+                if not json.load(response)["ok"]:
+                    raise RuntimeError("Telegram отклонил сообщение")
+        except Exception:
+            raise RuntimeError("Не удалось доставить отчёт. Он оставлен в очереди.") from None
+        with db:
+            db.execute("DELETE FROM outbox WHERE ts=?", (row["ts"],))
+        print(f"Telegram подтвердил отчёт {row['ts']}.")
+
+
+def backtest(bars, rules):
+    bars = sorted({bar.ts: bar for bar in bars}.values(), key=lambda bar: bar.ts)
+    if len(bars) < 450:
+        raise ValueError("Для проверки нужно минимум 450 часовых свечей")
+    split = len(bars) * 7 // 10
+    frozen = fit(bars[:split], rules.train_hours)
+    if frozen is None:
+        raise ValueError("Тренировочный период содержит слишком мало непрерывной истории")
+    active = frozen
+    wallets = {k: account(rules.initial_usd) for k in ("fixed", "rolling")}
+    outcomes = {}
+    first = bars[split].open
+    count = 0
+    for i in range(split, len(bars)):
+        future, known = bars[i], bars[i - 1]
+        if future.ts - known.ts != HOUR:
+            continue
+        if (i - split) % 24 == 0:
+            active = fit(bars[:i], rules.train_hours) or active
+        x = features(bars, i - 1)
+        quote = Quote(future.open, future.open, future.ts)
+        for key, model in (("fixed", frozen), ("rolling", active)):
+            outcomes[key] = decide(wallets[key], predict(model, x), quote, rules, known.ts)
+        count += 1
+    if not count:
+        raise ValueError("Недостаточно непрерывных свечей для проверки")
+    latest = bars[-1]
+    quote = Quote(latest.close, latest.close, latest.ts + HOUR)
+    print(f"Историческая симуляция, {count} часов, без биржевого спреда (комиссия и сдвиг цены учтены).")
+    for key, label in (("fixed", "Фиксированная модель"), ("rolling", "Переобучение раз в сутки")):
+        result = equity(wallets[key], quote, rules) / rules.initial_usd - 1
+        drawdown = max(outcomes[key]["drawdown"], 1 - equity(wallets[key], quote, rules) / wallets[key]["peak"])
+        print(f"{label}: {result:+.2%}, закрыто {wallets[key]['closes']}, просадка {drawdown:.2%}.")
+    passive = quote.sell(rules) / Quote(first, first, 0).buy(rules) - 1
+    print(f"Купить BTC и держать: {passive:+.2%}. Остаться в USD: 0.00%.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Симуляция автономной торговли BTC/USD")
+    parser.add_argument("--db", type=Path, default=ROOT / "runtime" / "paper.sqlite3")
+    parser.add_argument("--config", type=Path, default=ROOT / "config.json")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("tick", help="Принять решение по живому рынку")
+    commands.add_parser("notify", help="Отправить сохранённые отчёты")
+    commands.add_parser("status", help="Последняя запись основного портфеля")
+    importer = commands.add_parser("import-history", help="Загрузить часовой CSV Kraken в журнал")
+    importer.add_argument("csv", type=Path)
+    history = commands.add_parser("backtest", help="Проверить фиксированную и переобучаемую модели")
+    history.add_argument("--csv", type=Path)
+    args = parser.parse_args()
+    rules = Rules(**json.loads(args.config.read_text(encoding="utf-8")))
+    if args.command == "backtest":
+        backtest(read_csv(args.csv) if args.csv else live_market()[0], rules)
+        return
+    db = connect(args.db)
+    try:
+        if args.command == "tick":
+            bars, bid, ask, now = live_market()
+            run_tick(db, rules, bars, Quote(bid, ask, now))
+        elif args.command == "notify":
+            notify(db)
+        elif args.command == "import-history":
+            now = int(time.time())
+            bars = [bar for bar in read_csv(args.csv) if bar.ts + HOUR <= now]
+            with db:
+                save_bars(db, bars)
+            print(f"Свечей прочитано: {len(bars)}.")
+        else:
+            row = db.execute("SELECT * FROM decisions WHERE arm='active' ORDER BY ts DESC LIMIT 1").fetchone()
+            print(json.dumps({**dict(row), "body": json.loads(row["body"])} if row else {},
+                             ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    main()
