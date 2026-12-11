@@ -56,6 +56,8 @@ def experiment_tick(state, bars, quote, rules):
                 decision["reason"] = "завершение проверки" if close else "проверка гипотезы"
             elif not entry and not direction:
                 decision["reason"] = "нет прибыльного правила" if can_enter and move else "ожидание входа"
+        if trade and "pnl" in trade:
+            trade["return"] = trade["pnl"] / entry["cost"]
         if trade and "pnl" in trade and name in lab["scores"]:
             scores = lab["scores"][name]
             scores.append(trade["pnl"] / entry["cost"])

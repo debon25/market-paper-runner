@@ -65,6 +65,84 @@ class TraderTest(unittest.TestCase):
             replace(RULES, train_hours=300)
         self.assertEqual(fit(bars(400), 304)["examples"], 300)
 
+    def test_hourly_learning_when_active_waits(self):
+        db = connect(Path(":memory:"))
+        self.addCleanup(db.close)
+        def step(i, price):
+            with contextlib.redirect_stdout(io.StringIO()):
+                quiet = [Bar(j*HOUR, 100, 100 + 0.01*math.sin(j), 50) for j in range(400+i)]
+                run_tick(db, RULES, quiet, Quote(price, price, (400+i)*HOUR), "SOL")
+            return json.loads(db.execute("SELECT body FROM state").fetchone()[0])
+        for i in range(4):
+            self.assertEqual(step(i, 100)["learning"]["hours"], 0)
+        s = step(4, 105)
+        result = json.loads(db.execute("SELECT body FROM outcomes").fetchone()[0])
+        self.assertEqual(result["best"], "long")
+        self.assertEqual(result["returns"]["wait"], 0)
+        self.assertTrue(result["missed"])
+        self.assertEqual(len(result["lab"]), 3)
+        for t in result["lab"].values():
+            self.assertAlmostEqual(result["returns"][t["side"]], t["return"])
+        first = s["trial"]["models"]
+        self.assertEqual(first["experience"]["lab_examples"], 1)
+        self.assertNotEqual(first["experience"]["coef"], first["market"]["coef"])
+        self.assertEqual(s["learning"]["hours"], 1)
+        self.assertEqual(s["active"]["closes"], 0)
+        self.assertEqual(step(4, 90)["learning"]["hours"], 1)
+        s = step(5, 95)
+        self.assertEqual(s["trial"]["models"]["experience"]["outcomes"], 2)
+        self.assertEqual(s["model"], first["control"])
+        self.assertEqual(s["learning"]["accuracy"]["count"], 0)
+        for i in range(6, 9):
+            s = step(i, 100)
+        self.assertEqual(s["learning"]["accuracy"]["count"], 1)
+        self.assertEqual(s["learning"]["missed"], 3)
+        self.assertIn("Обучение основной модели", db.execute(
+            "SELECT body FROM outbox ORDER BY ts DESC LIMIT 1").fetchone()[0])
+
+    def test_trial_winner_activates_only_on_next_bar(self):
+        db = connect(Path(":memory:"))
+        self.addCleanup(db.close)
+        rules = replace(RULES, trial_hours=2, trial_min_closes=1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            for i in range(5):
+                run_tick(db, rules, bars(400+i), Quote(100, 100, (400+i)*HOUR))
+            s = json.loads(db.execute("SELECT body FROM state").fetchone()[0])
+            old = s["model"]
+            # Supply a completed winning trade at the boundary of the trial.
+            s["trial"]["accounts"]["experience"].update(cash=1050, closes=1, qty=0, entry=None)
+            with db:
+                db.execute("UPDATE state SET body=?", (json.dumps(s),))
+            run_tick(db, rules, bars(405), Quote(100, 100, 405*HOUR))
+            s = json.loads(db.execute("SELECT body FROM state").fetchone()[0])
+            self.assertTrue(s["last_trial"]["promoted"])
+            self.assertEqual(s["last_trial"]["winner"], "experience")
+            self.assertNotEqual(s["model"], old)
+            active = "SELECT body FROM decisions WHERE arm='active' ORDER BY ts DESC LIMIT 1"
+            self.assertEqual(json.loads(db.execute(active).fetchone()[0])["model"], old)
+            run_tick(db, rules, bars(406), Quote(100, 100, 406*HOUR))
+            self.assertEqual(json.loads(db.execute(active).fetchone()[0])["model"], s["model"])
+
+    def test_no_outcome_on_missing_or_stale_quote(self):
+        db = connect(Path(":memory:"))
+        self.addCleanup(db.close)
+        with contextlib.redirect_stdout(io.StringIO()):
+            for i, lag in [(0, 0), (4, 1800), (6, 0)]:
+                run_tick(db, RULES, bars(400+i), Quote(100, 100, (400+i)*HOUR+lag))
+        self.assertEqual(db.execute("SELECT count(*) FROM outcomes").fetchone()[0], 0)
+
+    def test_costs_make_wait_best(self):
+        db = connect(Path(":memory:"))
+        self.addCleanup(db.close)
+        with contextlib.redirect_stdout(io.StringIO()):
+            for i in range(5):
+                run_tick(db, RULES, bars(400+i), Quote(100, 100.1, (400+i)*HOUR))
+        result = json.loads(db.execute("SELECT body FROM outcomes").fetchone()[0])
+        self.assertEqual(result["best"], "wait")
+        self.assertLess(result["returns"]["long"], 0)
+        self.assertLess(result["returns"]["short"], 0)
+        self.assertFalse(result["missed"])
+
     def test_eth_separate_journal(self):
         db = connect(Path(":memory:"))
         with contextlib.redirect_stdout(io.StringIO()):

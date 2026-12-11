@@ -9,7 +9,7 @@ fi
 
 run_cycle() {
     local asset failed=0
-    for asset in BTC ETH; do
+    for asset in BTC ETH SOL; do
         if python3 -m trader --asset "$asset" --db "$PAPER_DB" tick >/dev/null; then
             echo "$asset market cycle succeeded."
         else
@@ -18,7 +18,7 @@ run_cycle() {
         fi
     done
     bash scripts/save-state.sh || return $?
-    for asset in BTC ETH; do
+    for asset in BTC ETH SOL; do
         python3 -m trader --asset "$asset" --db "$PAPER_DB" notify || failed=1
     done
     bash scripts/save-state.sh || return $?

@@ -13,13 +13,14 @@ from urllib.request import Request, urlopen
 
 from .engine import Quote, Rules, account, decide, equity, tick
 from .experiments import NAMES, experiment_tick
+from .learning import comparison, learning_window, settle
 from .market import HOUR, PAIRS, Bar, live_market, read_csv
 from .model import features, fit, predict
 
 
 ROOT = Path(__file__).resolve().parents[1]
 LABELS = {"active": "основная", "control": "текущая", "market": "свежий рынок",
-          "experience": "рынок + свои сделки"}
+          "experience": "с опытом"}
 
 
 def connect(path):
@@ -35,6 +36,9 @@ def connect(path):
             ts INTEGER NOT NULL, arm TEXT NOT NULL, quote_time INTEGER NOT NULL,
             bid REAL NOT NULL, ask REAL NOT NULL, body TEXT NOT NULL,
             PRIMARY KEY(ts, arm)
+        );
+        CREATE TABLE IF NOT EXISTS outcomes (
+            ts INTEGER PRIMARY KEY, end_ts INTEGER NOT NULL, body TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS outbox (ts INTEGER PRIMARY KEY, body TEXT NOT NULL);
     """)
@@ -64,9 +68,52 @@ def position(wallet):
     return "🟢 на рост" if wallet["qty"] > 0 else "🔴 на падение"
 
 
+def training_report(state, rules):
+    stats = state.get("learning", {})
+    lines = ["", "🧠 Обучение основной модели"]
+    if not stats.get("hours"):
+        return lines + ["Жду первые результаты за четыре часа.",
+                        "Пока рано судить об улучшении."]
+    lines.append(f"Проверено решений · {stats['hours']} × 3 варианта")
+    lines.append(f"При ожидании можно было заработать в {stats['missed']} из {stats['waited']} случаев."
+                 if stats["waited"] else "Ожиданий для оценки пока нет.")
+    lines.append(f"Разобрано учебных сделок · {stats['lab']}")
+    timing = stats["timing"]
+    if sum(timing.values()):
+        lines.append(f"Лучший вход · раньше {timing['earlier']} / вовремя {timing['same']} / позже {timing['later']}")
+    acc = stats.get("accuracy", {})
+    last = state.get("last_trial")
+    trial = state.get("trial") or last
+    if trial and "experience" in trial["last"]:
+        lines.append(f"В обучении · {stats.get('used', 0)} примеров из журнала")
+        lines.append(f"Проверка · {trial['observed']} из {rules.trial_hours} ч")
+        lines.append("Доходность с начала проверки")
+        for key, amount in trial["last"].items():
+            lines.append(f"{LABELS[key].capitalize()} · {amount / rules.initial_usd - 1:+.2%}")
+        if acc.get("count"):
+            lines.append(f"Средняя ошибка прогноза (сравнений {acc['count']})")
+            lines.append(f"Текущая {acc['control']:.2%} · с опытом {acc['experience']:.2%}")
+        diff = (trial["last"]["experience"] - trial["last"]["control"]) / rules.initial_usd
+        if abs(diff) < 0.00005:
+            lines.append("Пока доходность одинаковая.")
+        else:
+            lines.append(f"С опытом пока {'лучше' if diff > 0 else 'хуже'} на {abs(diff)*100:.2f} п. п.")
+    if last:
+        if state.get("trial") and "experience" in last["last"]:
+            gap = (last["last"]["experience"] - last["last"]["control"]) / rules.initial_usd
+            lines.append(f"Прошлая проверка · разница с опытом {gap*100:+.2f} п. п.")
+        if last.get("promoted"):
+            lines.append(f"✅ Прошлую проверку выиграла версия «{LABELS[last['winner']]}». Она включена.")
+        else:
+            lines.append("По итогам проверки оставили прежнюю модель.")
+    elif trial:
+        lines.append("Улучшение ещё не подтверждено.")
+    return lines
+
+
 def report(state, main, quote, rules, missed, note):
     asset = state.get("asset", "BTC")
-    title = {"BTC": "Биткоин", "ETH": "Эфир"}[asset]
+    title = {"BTC": "Биткоин", "ETH": "Эфир", "SOL": "Солана"}[asset]
     active = state["active"]
     value = equity(active, quote, rules)
     net = value / rules.initial_usd - 1
@@ -122,15 +169,9 @@ def report(state, main, quote, rules, missed, note):
             selected = NAMES.get(lab["choice"], "пропустить вход")
             lines.append(f"Последний выбор · {selected.lower()}")
         lines.append("Проценты учитывают расходы и открытые сделки.")
-    trial = state["trial"] or (state.get("last_trial") if note else None)
-    if trial:
-        lines.extend(["", "📊 Проверка новых моделей",
-                      f"Наблюдений · {trial['observed']} из {rules.trial_hours}"])
-        for key, amount in trial["last"].items():
-            lines.append(f"{LABELS[key].capitalize()} · {amount / rules.initial_usd - 1:+.2%}")
-    if note:
-        lines.append(note.replace("«market»", "«свежий рынок»").replace(
-            "«experience»", "«рынок и свои сделки»").capitalize() + ".")
+    lines.extend(training_report(state, rules))
+    if note and not state.get("last_trial"):
+        lines.append(note.capitalize() + ".")
     lines = [re.sub(r"(?<=\d)\.(?=\d)", ",", line) for line in lines]
     lines.append("")
     if state["model"]:
@@ -149,9 +190,9 @@ def queue_report(db, state, rules, quote, main, missed=0, note=None):
     slot = quote.received_at // interval * interval
     previous_slot = state.get("last_periodic_slot")
     due = previous_slot is None or slot > previous_slot
-    if not (state.get("report_version") != 2 or due or missed or note or main["trade"] or main.get("new_halt")):
+    if not (state.get("report_version") != 3 or due or missed or note or main["trade"] or main.get("new_halt")):
         return False
-    state["report_version"] = 2
+    state["report_version"] = 3
     message = report(state, main, quote, rules, missed, note)
     db.execute("INSERT INTO outbox VALUES (?, ?)", (quote.received_at, message))
     if due:
@@ -168,6 +209,7 @@ def record_experiments(db, state, history, quote, rules):
     experiments, settings = experiment_tick(state, history, quote, rules)
     for key, decision in experiments.items():
         journal(db, history[-1].ts, "lab_" + key, quote, decision, None, settings)
+    return experiments
 
 
 def run_tick(db, rules, bars, quote, asset="BTC"):
@@ -211,9 +253,15 @@ def run_tick(db, rules, bars, quote, asset="BTC"):
                 losses.append(trade["entry_ts"])
         existing_trial = state.get("trial")
         old_model = state.get("model")
-        decisions, note = tick(state, history, quote, rules, losses)
-        record_experiments(db, state, history, quote, rules)
-        models = (existing_trial or state["trial"] or {}).get("models", {})
+        experiments = record_experiments(db, state, history, quote, rules)
+        settle(db, ts, quote, rules, experiments)
+        outcomes = learning_window(db, state, ts, rules)
+        decisions, note = tick(state, history, quote, rules, losses, outcomes)
+        trial = state["trial"] or existing_trial or {}
+        models = trial.get("models", {})
+        if trial:
+            state["learning"]["accuracy"] = comparison(outcomes, trial["start"])
+            state["learning"]["used"] = models["experience"]["outcomes"]
         for arm, decision in decisions.items():
             used = (old_model or state["model"]) if arm == "active" else models.get(arm)
             journal(db, ts, arm, quote, decision, used, rules)

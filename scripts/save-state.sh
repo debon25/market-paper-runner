@@ -3,15 +3,17 @@ set -euo pipefail
 
 parent_file="$RUNNER_TEMP/paper-parent"
 test -s "$PAPER_DB"
-eth_db="${PAPER_DB%.sqlite3}-ETH.sqlite3"
+files=("$PAPER_DB" "${PAPER_DB%.sqlite3}-ETH.sqlite3" "${PAPER_DB%.sqlite3}-SOL.sqlite3")
 if [[ -f "$parent_file" ]]; then
     read -r previous < "$parent_file"
-    if git cat-file -e "$previous:paper-ETH.sqlite3" 2>/dev/null; then
-        test -s "$eth_db" || { echo "Missing ETH journal, refusing to overwrite state." >&2; exit 1; }
-    fi
+    for file in "${files[@]}"; do
+        if git cat-file -e "$previous:$(basename "$file")" 2>/dev/null; then
+            test -s "$file" || { echo "Missing journal, refusing to overwrite state." >&2; exit 1; }
+        fi
+    done
 fi
 tree=$(
-    for file in "$PAPER_DB" "$eth_db"; do
+    for file in "${files[@]}"; do
         if [[ -s "$file" ]]; then
             blob=$(git hash-object -w "$file") || exit 1
             printf '100644 blob %s\t%s\n' "$blob" "$(basename "$file")"

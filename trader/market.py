@@ -34,7 +34,7 @@ def kraken(method, **params):
     return next(value for key, value in body["result"].items() if key != "last")
 
 
-PAIRS = {"BTC": "XBTUSD", "ETH": "ETHUSD"}
+PAIRS = {"BTC": "XBTUSD", "ETH": "ETHUSD", "SOL": "SOLUSD"}
 
 
 def live_market(asset="BTC"):

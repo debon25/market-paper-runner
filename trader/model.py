@@ -20,16 +20,33 @@ def features(bars, i):
     return [1.0, *(max(-4.0, min(4.0, v)) for v in (*moves, vol / 0.01, relative_volume))]
 
 
-def fit(bars, hours, losses=()):
+def fit(bars, hours, losses=(), outcomes=None):
+    outcomes = outcomes or {}
+    used = lab_used = 0
     examples = []
+    valid_times = set()
     loss_times = set(losses)
     for i in range(max(24, len(bars) - hours), len(bars) - HORIZON):
         end = bars[i + HORIZON]
         x = features(bars, i)
         if x is None or end.ts - bars[i].ts != HORIZON * HOUR:
             continue
+        valid_times.add(bars[i].ts)
         y = math.log(end.close / bars[i].close)
         weight = 2 if bars[i].ts in loss_times else 1
+        outcome = outcomes.get(bars[i].ts)
+        if outcome:
+            used += 1
+            # One label per market instant, even if several accounts copied a trade.
+            # Forecast gross movement so decide() applies the cost threshold once.
+            y = outcome["move"] if outcome["best"] != "wait" else 0.0
+            weight += 1 + int(outcome["missed"])
+            if outcome["lab"]:
+                lab_used += 1
+                # Bound emphasis on costly mistakes. Opposite probes and their
+                # adaptive copy must never count as three independent labels.
+                worst = min(t["return"] for t in outcome["lab"].values())
+                weight += 0.5 + min(1.0, max(0.0, -worst) / 0.03)
         examples.append((x, max(-0.15, min(y, 0.15)), weight))
     if len(examples) < MIN_EXAMPLES:
         return None
@@ -52,7 +69,8 @@ def fit(bars, hours, losses=()):
     return {
         "trained_through": bars[-1].ts,
         "examples": len(examples),
-        "loss_examples": sum(w == 2 for _, _, w in examples),
+        "loss_examples": len(loss_times & valid_times),
+        "outcomes": used, "lab_examples": lab_used,
         "coef": coef,
     }
 

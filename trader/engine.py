@@ -148,7 +148,7 @@ def trial_choice(trial, ts, rules):
     return max(candidates, key=trial["last"].get), "кандидат прошёл условия"
 
 
-def tick(state, bars, quote, rules, losses):
+def tick(state, bars, quote, rules, losses, outcomes=None):
     ts = bars[-1].ts
     if "active" not in state:
         state.update(active=account(rules.initial_usd), start=ts,
@@ -160,18 +160,22 @@ def tick(state, bars, quote, rules, losses):
     main = decide(state["active"], predict(model, x), quote, rules, ts)
     decisions = {"active": main}
     note = None
-    if model and state["trial"] is None and ts - state.get("last_trial_end", model["trained_through"]) >= 24 * HOUR:
+    # Freeze the incumbent. Evaluate two policies that retrain every hour
+    # on exactly the data available before each new forecast.
+    if state["trial"] and not state["trial"].get("rolling"):
+        state["trial"] = None
+    if model and outcomes:
         market_model = fit(bars, rules.train_hours)
-        experienced = fit(bars, rules.train_hours, losses) if losses else None
-        if market_model:
-            models = {"control": model, "market": market_model}
-            if experienced and experienced["loss_examples"]:
-                models["experience"] = experienced
-            state["trial"] = {"start": ts, "observed": 0, "models": models,
-                              "accounts": {key: account(rules.initial_usd) for key in models}}
+        experienced = fit(bars, rules.train_hours, losses, outcomes)
+        if market_model and experienced and experienced["outcomes"]:
+            models = {"control": model, "market": market_model, "experience": experienced}
+            if state["trial"] is None:
+                state["trial"] = {"start": ts, "observed": 0, "rolling": True,
+                                  "accounts": {key: account(rules.initial_usd) for key in models}}
+            state["trial"]["models"] = models
     trial = state["trial"]
     if trial is not None:
-        trial["observed"] += x is not None
+        trial["observed"] += int(x is not None and trial["models"]["market"]["trained_through"] == ts)
         trial["last"] = {}
         for key, wallet in trial["accounts"].items():
             decision = decide(wallet, predict(trial["models"][key], x), quote, rules, ts)
@@ -181,7 +185,8 @@ def tick(state, bars, quote, rules, losses):
         if note:
             state["last_trial_end"] = ts
             state["last_trial"] = {"start": trial["start"], "observed": trial["observed"],
-                                   "last": trial["last"], "winner": winner, "note": note}
+                                   "last": trial["last"], "winner": winner, "note": note,
+                                   "promoted": bool(winner and rules.auto_promote and not state["active"]["halted"])}
             if winner and rules.auto_promote and not state["active"]["halted"]:
                 state["model"] = trial["models"][winner]
                 note += f", со следующей свечи активна версия «{winner}»"
