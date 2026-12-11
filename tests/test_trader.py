@@ -4,6 +4,8 @@ import json
 import math
 import tempfile
 import unittest
+from urllib.parse import parse_qs
+from trader.reports import digest, periods, queue_report
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -97,7 +99,7 @@ class TraderTest(unittest.TestCase):
             s = step(i, 100)
         self.assertEqual(s["learning"]["accuracy"]["count"], 5)
         self.assertEqual(s["learning"]["missed"], 3)
-        self.assertIn("Обучение основной модели", db.execute(
+        self.assertIn("Проверено решений", db.execute(
             "SELECT body FROM outbox ORDER BY ts DESC LIMIT 1").fetchone()[0])
 
     def test_trial_winner_activates_only_on_next_bar(self):
@@ -197,10 +199,7 @@ class TraderTest(unittest.TestCase):
         self.assertEqual(after["active"],before["active"])
         self.assertEqual(after["trial"]["observed"],1)
         reports = db.execute("SELECT body FROM outbox").fetchall()
-        self.assertEqual(len(reports),1)
-        for letter in "ABCDEFG":
-            self.assertIn(letter+" · ", reports[0][0])
-        self.assertLess(len(reports[0][0]),4096)
+        self.assertEqual(len(reports),0)
 
     def test_eth_separate_journal(self):
         db = connect(Path(":memory:"))
@@ -296,8 +295,9 @@ class TraderTest(unittest.TestCase):
                 run_tick(db, RULES, bars(403), Quote(140, 141, 403 * HOUR))
                 stamps = db.execute("SELECT ts FROM decisions WHERE arm='active' ORDER BY ts").fetchall()
                 self.assertEqual([row[0] for row in stamps], [399 * HOUR, 402 * HOUR])
+                run_tick(db, RULES, bars(405), Quote(140, 141, 405 * HOUR))
                 latest = db.execute("SELECT body FROM outbox ORDER BY ts DESC LIMIT 1").fetchone()[0]
-                self.assertIn("Пропущено часов · 2", latest)
+                self.assertIn("Часов без наблюдений · 3", latest)
             finally:
                 db.close()
 
@@ -318,7 +318,7 @@ class TraderTest(unittest.TestCase):
             finally:
                 db.close()
 
-    def test_half_hour_report_reuses_candle_without_repeating_decision(self):
+    def test_half_hour_checks_do_not_queue_reports(self):
         with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(io.StringIO()):
             path = Path(work) / "state.sqlite3"
             db = connect(path)
@@ -332,15 +332,60 @@ class TraderTest(unittest.TestCase):
                 run_tick(db, RULES, history, Quote(140, 141, start + 31 * 60))
                 run_tick(db, RULES, history, Quote(140, 141, start + 36 * 60))
                 reports = db.execute("SELECT ts, body FROM outbox ORDER BY ts").fetchall()
-                self.assertEqual([row["ts"] for row in reports], [start + 120, start + 31 * 60])
-                self.assertIn("Основной счёт", reports[1]["body"])
-                self.assertIn("Эксперименты", reports[1]["body"])
-                self.assertTrue(reports[1]["body"].endswith("19:31 · Минск"))
-                self.assertNotIn("UTC", reports[1]["body"])
+                self.assertEqual(reports, [])
                 self.assertEqual(db.execute("SELECT count(*) FROM decisions WHERE arm='active'").fetchone()[0], 1)
             finally:
                 db.close()
 
+
+    def test_calendar_periods_and_net_returns(self):
+        db = connect(Path(":memory:"))
+        self.addCleanup(db.close)
+        end = (24*20-3)*HOUR  # local midnight
+        state = {"asset":"BTC", "active":account(1000), "trial":{
+            "start":end-25*HOUR, "observed":25, "accounts":{}}}
+        for j in range(25):
+            ts = end - (25-j)*HOUR
+            for key in ["active", *ARMS]:
+                trade = {"pnl":5} if j in [0,5,24] else None
+                db.execute("INSERT INTO decisions VALUES (?,?,?,?,?,?)",
+                           (ts,key,ts+HOUR,100,100,json.dumps({"equity":1000+10*j,"trade":trade})))
+            if j:
+                for _ in range(2):
+                    queue_report(db,state,RULES,Quote(100,100,ts+HOUR),ts)
+        reports = list(db.execute("SELECT ts,body FROM outbox ORDER BY ts"))
+        self.assertEqual([r[0] for r in reports],list(range(end-21*HOUR,end+1,3*HOUR)))
+        self.assertEqual([periods(r[0]) for r in reports],
+                         [[3],[3,6],[3],[3,6,12],[3],[3,6],[3],[3,6,12,24]])
+        text = reports[-1][1]
+        self.assertIn("3 ч · +2,48% · закрыто 1",text)
+        self.assertIn("24 ч · +24,00% · закрыто 2",text)
+        self.assertIn("+2,48% / +5,08% / +10,71% / +24,00%",text)
+        for k in "ABCDEFG":
+            self.assertIn(k+" ", text)
+        self.assertLess(len(digest(end,[text]*3)),4096)
+
+    def test_aggregate_waits_for_delayed_pair_and_sends_once(self):
+        dbs = [connect(Path(":memory:")) for _ in range(3)]
+        for db in dbs:
+            self.addCleanup(db.close)
+        for i in range(2):
+            with dbs[i]:
+                dbs[i].execute("INSERT INTO outbox VALUES (0, ?)", (["BTC","ETH"][i],))
+        with patch.dict("os.environ", {"TG_TOKEN":"test","TG_CHAT_ID":"1"}), patch(
+                "trader.__main__.time.time",return_value=301), patch(
+                "trader.__main__.urlopen",return_value=io.BytesIO(b'{"ok":true}')) as send:
+            with contextlib.redirect_stdout(io.StringIO()):
+                notify(dbs[0],dbs[1:])
+                send.assert_not_called()
+                with dbs[2]:
+                    dbs[2].execute("INSERT INTO outbox VALUES (0,'SOL')")
+                notify(dbs[0],dbs[1:])
+                notify(dbs[0],dbs[1:])
+            send.assert_called_once()
+            message = parse_qs(send.call_args.args[0].data.decode())["text"][0]
+            self.assertIn("BTC\n\nETH\n\nSOL",message)
+            self.assertTrue(message.endswith("Минск"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@
   "trial_min_coverage": 0.85,
   "trial_min_closes": 5,
   "min_advantage": 0.0025,
-  "report_minutes": 30,
+  "report_minutes": 180,
   "auto_promote": true,
   "allow_short": true
 }

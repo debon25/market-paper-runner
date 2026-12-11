@@ -18,9 +18,7 @@ run_cycle() {
         fi
     done
     bash scripts/save-state.sh || return $?
-    for asset in BTC ETH SOL; do
-        python3 -m trader --asset "$asset" --db "$PAPER_DB" notify || failed=1
-    done
+    python3 -m trader --db "$PAPER_DB" notify --all || failed=1
     bash scripts/save-state.sh || return $?
     return "$failed"
 }
