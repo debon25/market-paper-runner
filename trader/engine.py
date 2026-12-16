@@ -155,7 +155,7 @@ def trial_choice(trial, ts, rules):
 
 
 def active_decision(wallet, signal, quote, rules, ts):
-    """Small paper trades for exploration. Keep the trial accounts unchanged."""
+    """Shared execution policy for the main and comparison paper accounts."""
     settings = replace(rules, allocation=min(rules.active_allocation, rules.allocation))
     entry = wallet["entry"]
     expired = entry is not None and ts - entry["ts"] >= HORIZON * HOUR
@@ -202,7 +202,7 @@ def risk_decision(wallet, signal, quote, rules, ts):
             reason = "истекли четыре часовые свечи"
     elif ts < wallet.get("resume_at", 0):
         reason = "пауза после убытка"
-    result = decide(wallet, 0 if reason else signal, quote, rules, ts)
+    result = active_decision(wallet, 0 if reason else signal, quote, rules, ts)
     result["signal"] = signal
     if reason and not wallet["halted"]:
         result["reason"] = reason
@@ -215,7 +215,8 @@ def compare_models(state, bars, quote, rules, losses, outcomes):
     ts = bars[-1].ts
     x = features(bars, len(bars) - 1)
     trial = state.get("trial")
-    if trial and set(trial["accounts"]) != set(ARMS):
+    policy_id = ["active-v1", rules.active_threshold, min(rules.allocation, rules.active_allocation), HORIZON]
+    if trial and (set(trial["accounts"]) != set(ARMS) or trial.get("policy") != policy_id):
         state["previous_trial"] = trial
         trial = state["trial"] = None
     market = fit(bars, rules.train_hours)
@@ -226,7 +227,7 @@ def compare_models(state, bars, quote, rules, losses, outcomes):
             daily = experienced
         if trial is None:
             trial = state["trial"] = {
-                "start": ts, "observed": 0, "started_at": quote.received_at,
+                "start": ts, "observed": 0, "started_at": quote.received_at, "policy": policy_id,
                 "accounts": {key: account(rules.initial_usd) for key in ARMS},
             }
         trial["models"] = {
@@ -241,7 +242,7 @@ def compare_models(state, bars, quote, rules, losses, outcomes):
         trial["observed"] += int(x is not None and market is not None)
         trial["last"] = {}
         for key, wallet in trial["accounts"].items():
-            policy = risk_decision if key == "risk" else decide
+            policy = risk_decision if key == "risk" else active_decision
             decision = policy(wallet, predict(trial["models"][key], x), quote, rules, ts)
             decisions[key] = decision
             trial["last"][key] = decision["equity"]

@@ -170,11 +170,36 @@ class TraderTest(unittest.TestCase):
         self.assertEqual(equal, fit(sample, 400, outcomes=outcomes, equal=True))
         self.assertNotEqual(normal, fit(sample, 400, outcomes=outcomes))
 
+    def test_active_comparison_starts_once_and_preserves_old_trial(self):
+        old = {"start": 0, "observed": 121, "accounts": {k: account(1000) for k in ARMS}}
+        state = {"model": fit(bars(400),400), "trial":old}
+        with patch("trader.engine.predict", return_value=.003):
+            for i in range(5):
+                decisions, _ = compare_models(state, bars(400+i), Quote(100,100,(400+i)*HOUR),
+                                              RULES, [], {})
+                self.assertEqual(state["trial"]["observed"], i+1)
+                for key in ARMS:
+                    d = decisions[key]
+                    self.assertEqual(d["action"], "buy" if i==0 else "sell" if i==4 else "skip")
+                    if i==0:
+                        self.assertEqual(state["trial"]["accounts"][key]["cash"],950)
+                    if i==4:
+                        self.assertLess(d["trade"]["pnl"],0)
+        self.assertEqual(state["previous_trial"],old)
+        self.assertEqual(state["trial"]["start"],399*HOUR)
+
+    def test_comparison_not_added_to_daily_balance(self):
+        row = json.loads(self.daily_row("BTC"))
+        row.update(trial_start=100, results=[1,-1,0,2,0,3,-4])
+        msg = digest(0,[json.dumps(row)]*3)
+        for part in ["A +3,00","B -3,00","G -12,00","$3 003,00","+$3,00"]:
+            self.assertIn(part,msg)
+
     def test_risk_exit_and_cooldown(self):
         w = account(1000)
         risk_decision(w, .03, Quote(100, 100, HOUR), RULES, 0)
         exit_ = risk_decision(w, .03, Quote(96, 96, 2*HOUR), RULES, HOUR)
-        self.assertLess(exit_["trade"]["pnl"], -5)
+        self.assertAlmostEqual(exit_["trade"]["pnl"], 50 * (Quote(96,96,0).sell(RULES)/Quote(100,100,0).buy(RULES)-1))
         self.assertIsNone(risk_decision(w, .03, Quote(97, 97, 4*HOUR), RULES, 3*HOUR)["trade"])
         self.assertEqual(risk_decision(w, -.03, Quote(97, 97, 6*HOUR), RULES, 5*HOUR)["action"], "sell")
         self.assertGreater(risk_decision(w, -.03, Quote(92, 92, 10*HOUR), RULES, 9*HOUR)["trade"]["pnl"], 0)
@@ -362,7 +387,7 @@ class TraderTest(unittest.TestCase):
             self.assertIn(part,msg)
         self.assertLess(len(msg),350)
 
-    def test_active_small_trades_keep_trial_strict(self):
+    def test_active_small_trades_keep_cost_benchmark_strict(self):
         w = account(1000)
         q = Quote(100,100,HOUR)
         self.assertIsNone(active_decision(w,.002,q,RULES,0)["trade"])
