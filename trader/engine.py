@@ -1,5 +1,5 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .market import HOUR
 from .model import HORIZON, MIN_EXAMPLES, features, fit, predict
@@ -17,7 +17,9 @@ class Rules:
     trial_min_coverage: float
     trial_min_closes: int
     min_advantage: float
-    report_minutes: int
+    report_hour: int
+    active_threshold: float
+    active_allocation: float
     auto_promote: bool
     allow_short: bool = False
 
@@ -31,9 +33,13 @@ class Rules:
                 or not 0 < self.max_drawdown <= 0.5
                 or not 0 < self.trial_min_coverage <= 1 or self.min_advantage < 0):
             raise ValueError("Проверь денежные лимиты и пороги")
-        for value in (self.train_hours, self.trial_hours, self.trial_min_closes, self.report_minutes):
+        for value in (self.train_hours, self.trial_hours, self.trial_min_closes):
             if type(value) is not int or value < 1:
                 raise ValueError("Интервалы и количество сделок должны быть целыми положительными числами")
+        if type(self.report_hour) is not int or not 0 <= self.report_hour < 24:
+            raise ValueError("Неверный час отчёта")
+        if not 0 < self.active_threshold < 1 or not 0 < self.active_allocation <= 1:
+            raise ValueError("Проверь порог входа и долю основного счёта")
         if self.train_hours < MIN_EXAMPLES + HORIZON or not all(type(flag) is bool for flag in (self.auto_promote, self.allow_short)):
             raise ValueError("Проверь окно обучения и переключатель смены модели")
 
@@ -148,6 +154,26 @@ def trial_choice(trial, ts, rules):
     return max(candidates, key=trial["last"].get), "кандидат прошёл условия"
 
 
+def active_decision(wallet, signal, quote, rules, ts):
+    """Small paper trades for exploration. Keep the trial accounts unchanged."""
+    settings = replace(rules, allocation=min(rules.active_allocation, rules.allocation))
+    entry = wallet["entry"]
+    expired = entry is not None and ts - entry["ts"] >= HORIZON * HOUR
+    direction = 0
+    if signal is not None and abs(signal) >= rules.active_threshold:
+        direction = 1 if signal > 0 else -1
+    result = decide(wallet, 0 if expired else signal, quote, settings, ts,
+                    probe_direction=direction)
+    result.update(signal=signal, entry_threshold=rules.active_threshold,
+                  allocation=settings.allocation)
+    if result["trade"] and not result["halted"]:
+        if expired:
+            result["reason"] = "истекли четыре часовые свечи"
+        elif not entry:
+            result["reason"] = "учебный вход по прогнозу"
+    return result
+
+
 def tick(state, bars, quote, rules, losses, outcomes=None):
     ts = bars[-1].ts
     if "active" not in state:
@@ -157,7 +183,7 @@ def tick(state, bars, quote, rules, losses, outcomes=None):
     if state["model"] is None:
         state["model"] = fit(bars, rules.train_hours)
     model = state["model"]
-    main = decide(state["active"], predict(model, x), quote, rules, ts)
+    main = active_decision(state["active"], predict(model, x), quote, rules, ts)
     decisions, note = compare_models(state, bars, quote, rules, losses, outcomes)
     return {"active": main, **decisions}, note
 

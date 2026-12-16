@@ -109,7 +109,7 @@ def run_tick(db, rules, bars, quote, asset="BTC"):
             return
         current_rules = asdict(rules)
         if row and any(state["rules"].get(key) != value
-                       for key, value in current_rules.items() if key != "report_minutes"):
+                       for key, value in current_rules.items() if key not in ("report_hour", "active_threshold", "active_allocation")):
             state["trial"] = None
             state["last_trial_end"] = ts - HOUR * 24
         save_bars(db, bars)
@@ -155,15 +155,7 @@ def notify(db, others=()):
         if len(batch) < len(journals) and time.time() < end + 15 * 60:
             break
         parts = [body for _, body in batch]
-        if len(batch) < len(journals):
-            parts.append("⚠️ Для части монет нет свежих данных.")
-        message = digest(end, parts)
-        if len(message) > 4000:
-            # Drop per-experiment detail before Telegram's size limit, keeping A–G.
-            parts = ["\n".join(line for line in part.splitlines()
-                               if not line.startswith(("По тренду ·", "Против тренда ·", "С опытом ·")))
-                     for part in parts]
-            message = digest(end, parts)
+        message = digest(end, parts, partial=len(batch) < len(journals))
         request = Request(f"https://api.telegram.org/bot{token}/sendMessage",
                           data=urlencode({"chat_id": chat_id, "text": message}).encode())
         try:
@@ -174,9 +166,16 @@ def notify(db, others=()):
             raise RuntimeError(f"Telegram вернул HTTP {error.code}. Отчёт оставлен в очереди.") from None
         except (URLError, TimeoutError, ValueError, KeyError, RuntimeError):
             raise RuntimeError("Не удалось подтвердить доставку Telegram. Отчёт оставлен в очереди.") from None
-        for journal_db, _ in batch:
+        for journal_db in journals:
             with journal_db:
                 journal_db.execute("DELETE FROM outbox WHERE ts=?", (end,))
+                # After partial delivery, a delayed asset must not generate a second digest.
+                if len(batch) < len(journals):
+                    row = journal_db.execute("SELECT body FROM state WHERE id=1").fetchone()
+                    if row:
+                        state = json.loads(row["body"])
+                        state["last_periodic_slot"] = max(end, state.get("last_periodic_slot", -1))
+                        save_state(journal_db, state)
         print(f"Telegram подтвердил отчёт {end}.")
 
 

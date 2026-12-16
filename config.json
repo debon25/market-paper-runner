@@ -9,7 +9,9 @@
   "trial_min_coverage": 0.85,
   "trial_min_closes": 5,
   "min_advantage": 0.0025,
-  "report_minutes": 180,
+  "report_hour": 19,
+  "active_threshold": 0.0025,
+  "active_allocation": 0.05,
   "auto_promote": true,
   "allow_short": true
 }

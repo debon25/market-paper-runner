@@ -5,13 +5,13 @@ import math
 import tempfile
 import unittest
 from urllib.parse import parse_qs
-from trader.reports import digest, periods, queue_report
+from trader.reports import digest, queue_report
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from trader.__main__ import ROOT, connect, notify, run_tick
-from trader.engine import ARMS, compare_models, risk_decision, Quote, Rules, account, decide, equity, trial_choice
+from trader.engine import active_decision, ARMS, compare_models, risk_decision, Quote, Rules, account, decide, equity, trial_choice
 from trader.experiments import experiment_tick, select_strategy
 from trader.market import HOUR, Bar
 from trader.model import fit
@@ -99,8 +99,7 @@ class TraderTest(unittest.TestCase):
             s = step(i, 100)
         self.assertEqual(s["learning"]["accuracy"]["count"], 5)
         self.assertEqual(s["learning"]["missed"], 3)
-        self.assertIn("Проверено решений", db.execute(
-            "SELECT body FROM outbox ORDER BY ts DESC LIMIT 1").fetchone()[0])
+        self.assertEqual(s["learning"]["hours"], 5)
 
     def test_trial_winner_activates_only_on_next_bar(self):
         db = connect(Path(":memory:"))
@@ -207,7 +206,7 @@ class TraderTest(unittest.TestCase):
             for _ in range(2):
                 run_tick(db, RULES, bars(600), Quote(150, 151, 600*HOUR), "ETH")
         self.assertEqual(db.execute("SELECT count(*) FROM decisions").fetchone()[0], 11)
-        self.assertIn("ETH/USD", db.execute("SELECT * FROM outbox").fetchone()[1])
+        self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0],0)
         with self.assertRaises(ValueError):
             run_tick(db, RULES, bars(600), Quote(150, 151, 600*HOUR), "BTC")
         db.close()
@@ -296,17 +295,20 @@ class TraderTest(unittest.TestCase):
                 stamps = db.execute("SELECT ts FROM decisions WHERE arm='active' ORDER BY ts").fetchall()
                 self.assertEqual([row[0] for row in stamps], [399 * HOUR, 402 * HOUR])
                 run_tick(db, RULES, bars(405), Quote(140, 141, 405 * HOUR))
-                latest = db.execute("SELECT body FROM outbox ORDER BY ts DESC LIMIT 1").fetchone()[0]
-                self.assertIn("Часов без наблюдений · 3", latest)
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
             finally:
                 db.close()
+
+    def daily_row(self, asset):
+        return json.dumps(dict(asset=asset, balance=1001, pnl=1, closed=1, buy=0.1, sell=0.1,
+                               position=0, halted=False, missing=0))
 
     def test_telegram_failure_preserves_pending_report(self):
         with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(io.StringIO()):
             db = connect(Path(work) / "state.sqlite3")
             try:
                 with db:
-                    db.execute("INSERT INTO outbox VALUES (0, 'test')")
+                    db.execute("INSERT INTO outbox VALUES (0, ?)", (self.daily_row("BTC"),))
                 with patch.dict("os.environ", {"TG_TOKEN": "test", "TG_CHAT_ID": "1"}):
                     with patch("trader.__main__.urlopen", side_effect=TimeoutError):
                         with self.assertRaises(RuntimeError):
@@ -322,8 +324,8 @@ class TraderTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(io.StringIO()):
             path = Path(work) / "state.sqlite3"
             db = connect(path)
-            history = bars(400)
-            start = 400 * HOUR
+            history = bars(401)
+            start = 401 * HOUR
             run_tick(db, RULES, history, Quote(139, 140, start + 120))
             db.close()
             db = connect(path)
@@ -338,32 +340,39 @@ class TraderTest(unittest.TestCase):
                 db.close()
 
 
-    def test_calendar_periods_and_net_returns(self):
+    def test_daily_minsk_only_and_short_cover(self):
         db = connect(Path(":memory:"))
         self.addCleanup(db.close)
-        end = (24*20-3)*HOUR  # local midnight
-        state = {"asset":"BTC", "active":account(1000), "trial":{
-            "start":end-25*HOUR, "observed":25, "accounts":{}}}
+        end = (24*20+16)*HOUR
+        state = {"asset":"BTC", "active":account(1000)}
         for j in range(25):
             ts = end - (25-j)*HOUR
-            for key in ["active", *ARMS]:
-                trade = {"pnl":5} if j in [0,5,24] else None
-                db.execute("INSERT INTO decisions VALUES (?,?,?,?,?,?)",
-                           (ts,key,ts+HOUR,100,100,json.dumps({"equity":1000+10*j,"trade":trade})))
+            t = {0:{"qty":4}, 5:{"qty":.02}, 24:{"qty":.02, "pnl":4}}.get(j)
+            d = {"equity":1000+j, "trade":t, "action":"sell" if j==5 else "buy"}
+            db.execute("INSERT INTO decisions VALUES (?,?,?,?,?,?)",
+                       (ts,"active",ts+HOUR,100,100,json.dumps(d)))
             if j:
                 for _ in range(2):
                     queue_report(db,state,RULES,Quote(100,100,ts+HOUR),ts)
-        reports = list(db.execute("SELECT ts,body FROM outbox ORDER BY ts"))
-        self.assertEqual([r[0] for r in reports],list(range(end-21*HOUR,end+1,3*HOUR)))
-        self.assertEqual([periods(r[0]) for r in reports],
-                         [[3],[3,6],[3],[3,6,12],[3],[3,6],[3],[3,6,12,24]])
-        text = reports[-1][1]
-        self.assertIn("3 ч · +2,48% · закрыто 1",text)
-        self.assertIn("24 ч · +24,00% · закрыто 2",text)
-        self.assertIn("+2,48% / +5,08% / +10,71% / +24,00%",text)
-        for k in "ABCDEFG":
-            self.assertIn(k+" ", text)
-        self.assertLess(len(digest(end,[text]*3)),4096)
+        reports = list(db.execute("SELECT ts,body FROM outbox"))
+        self.assertEqual([r[0] for r in reports],[end])
+        msg = digest(end,[reports[0][1]])
+        for part in ["19:00", "Куплено · 0,02 BTC", "Продано · 0,02 BTC",
+                     "Закрыто сделок · 1", "+$24,00", "$1 024,00"]:
+            self.assertIn(part,msg)
+        self.assertLess(len(msg),350)
+
+    def test_active_small_trades_keep_trial_strict(self):
+        w = account(1000)
+        q = Quote(100,100,HOUR)
+        self.assertIsNone(active_decision(w,.002,q,RULES,0)["trade"])
+        self.assertEqual(active_decision(w,-.003,q,RULES,HOUR)["action"],"sell")
+        self.assertAlmostEqual(w["cash"],950)
+        self.assertEqual(decide(account(1000),-.003,q,RULES,0)["action"],"skip")
+        close = active_decision(w,-.003,q,RULES,5*HOUR)
+        self.assertEqual(close["action"],"buy")
+        self.assertLess(close["trade"]["pnl"],0)
+        self.assertEqual(close["signal"],-.003)
 
     def test_aggregate_waits_for_delayed_pair_and_sends_once(self):
         dbs = [connect(Path(":memory:")) for _ in range(3)]
@@ -371,7 +380,7 @@ class TraderTest(unittest.TestCase):
             self.addCleanup(db.close)
         for i in range(2):
             with dbs[i]:
-                dbs[i].execute("INSERT INTO outbox VALUES (0, ?)", (["BTC","ETH"][i],))
+                dbs[i].execute("INSERT INTO outbox VALUES (0, ?)", (self.daily_row(["BTC","ETH"][i]),))
         with patch.dict("os.environ", {"TG_TOKEN":"test","TG_CHAT_ID":"1"}), patch(
                 "trader.__main__.time.time",return_value=301), patch(
                 "trader.__main__.urlopen",return_value=io.BytesIO(b'{"ok":true}')) as send:
@@ -379,12 +388,14 @@ class TraderTest(unittest.TestCase):
                 notify(dbs[0],dbs[1:])
                 send.assert_not_called()
                 with dbs[2]:
-                    dbs[2].execute("INSERT INTO outbox VALUES (0,'SOL')")
+                    dbs[2].execute("INSERT INTO outbox VALUES (0, ?)",(self.daily_row("SOL"),))
                 notify(dbs[0],dbs[1:])
                 notify(dbs[0],dbs[1:])
             send.assert_called_once()
             message = parse_qs(send.call_args.args[0].data.decode())["text"][0]
-            self.assertIn("BTC\n\nETH\n\nSOL",message)
+            self.assertIn("0,1 BTC · 0,1 ETH · 0,1 SOL",message)
+            self.assertIn("+$3,00",message)
+            self.assertIn("$3 003,00",message)
             self.assertTrue(message.endswith("Минск"))
 
 if __name__ == "__main__":
