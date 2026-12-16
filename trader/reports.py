@@ -3,6 +3,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from .engine import ARMS
+from .extended import EXTRA
 from .market import HOUR
 
 
@@ -38,6 +39,11 @@ def queue_report(db, state, rules, quote, ts):
     if trial and trial.get("policy"):
         stats["trial_start"] = trial["start"]
         stats["results"] = [trial["last"][key] - rules.initial_usd for key in ARMS]
+        if "extended" in trial:
+            extra = trial["extended"]
+            stats["extra_start"] = extra["start"]
+            stats["results"].extend(extra["last"][key] - rules.initial_usd for key in EXTRA)
+            stats["cat_missed"] = extra.get("cat_missed", 0)
     db.execute("INSERT INTO outbox VALUES (?, ?)", (end, json.dumps(stats)))
     state["last_periodic_slot"] = end
     return True
@@ -74,11 +80,14 @@ def digest(end, sections, partial=False):
         if row["halted"]:
             lines.append(f"⛔ {row['asset']} · достигнут лимит потерь")
     if not partial and all("results" in row for row in data):
-        if len({row["trial_start"] for row in data}) == 1:
+        if len({(row["trial_start"], row.get("extra_start"), len(row["results"])) for row in data}) == 1:
             totals = [sum(values) for values in zip(*(row["results"] for row in data), strict=True)]
             results = [f"{letter} {value:+.2f}".replace(".", ",") for letter, value in
-                       zip("ABCDEFG", totals, strict=True)]
-            lines.extend(["", "Модели с начала теста, $", " · ".join(results[:4]), " · ".join(results[4:])])
+                       zip("ABCDEFGHIJKLMNO"[:len(totals)], totals, strict=True)]
+            lines.extend(["", "Модели с начала теста, $"])
+            lines.extend(" · ".join(results[i:i+4]) for i in range(0, len(results), 4))
+            if any(row.get("cat_missed") for row in data):
+                lines.append("⚠️ У O были пропуски прогнозов.")
         else:
             lines.append("У моделей разные даты старта, сравнение отложено.")
     if partial or any(row["missing"] for row in data):

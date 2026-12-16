@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 from .engine import Quote, Rules, account, compare_models, decide, equity, tick
 from .experiments import experiment_tick
+from .extended import extended_tick
 from .learning import comparison, learning_window, settle
 from .market import HOUR, PAIRS, Bar, live_market, read_csv
 from .model import features, fit, predict
@@ -65,6 +66,12 @@ def record_experiments(db, state, history, quote, rules):
     return experiments
 
 
+def record_extended(db, trial, history, quote, rules, outcomes):
+    decisions = extended_tick(trial, history, quote, rules, outcomes)
+    for key, decision in decisions.items():
+        journal(db, history[-1].ts, key, quote, decision, None, rules)
+
+
 def recent_losses(db, ts, rules):
     losses = []
     for row in db.execute("SELECT body FROM decisions WHERE arm='active' AND ts >= ?",
@@ -102,7 +109,12 @@ def run_tick(db, rules, bars, quote, asset="BTC"):
                 trial = state["trial"] or state.get("last_trial")
                 for arm, decision in decisions.items():
                     journal(db, ts, arm, quote, decision, trial["models"][arm], rules)
-            if launch or state.get("report_version") != 5:
+            trial = state.get("trial")
+            added = ts == previous and trial and "extended" not in trial
+            if added:
+                outcomes = learning_window(db, state, ts, rules)
+                record_extended(db, trial, bars, quote, rules, outcomes)
+            if launch or added or state.get("report_version") != 5:
                 state["report_version"] = 5
                 save_state(db, state)
             print("Эта свеча уже обработана.")
@@ -124,6 +136,7 @@ def run_tick(db, rules, bars, quote, asset="BTC"):
         trial = state["trial"] or (state.get("last_trial") if note else None) or {}
         models = trial.get("models", {})
         if trial:
+            record_extended(db, trial, history, quote, rules, outcomes)
             state["learning"]["accuracy"] = comparison(outcomes, trial["start"])
             state["learning"]["used"] = models["experience"]["outcomes"]
         for arm, decision in decisions.items():

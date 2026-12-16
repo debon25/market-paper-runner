@@ -10,7 +10,7 @@ from .model import HORIZON
 def settle(db, ts, quote, rules, experiments):
     start = ts - HORIZON * HOUR
     rows = {r["arm"]: r for r in db.execute(
-        "SELECT * FROM decisions WHERE ts=? AND arm NOT LIKE 'lab_%'",
+        "SELECT * FROM decisions WHERE ts=? AND arm IN ('active', 'control', 'experience', 'market')",
         (start,))}
     if "active" not in rows:
         return

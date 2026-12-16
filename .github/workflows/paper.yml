@@ -34,6 +34,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Prepare CatBoost for model O
+        run: |
+          python3 -m venv "$RUNNER_TEMP/trader-env"
+          echo "$RUNNER_TEMP/trader-env/bin" >> "$GITHUB_PATH"
+          if ! "$RUNNER_TEMP/trader-env/bin/python" -m pip install --only-binary=:all: -r requirements.txt; then
+            echo "::warning::CatBoost installation failed. Other paper accounts will continue."
+          else
+            "$RUNNER_TEMP/trader-env/bin/python" -c "from catboost import CatBoostRegressor; print(CatBoostRegressor(iterations=2, verbose=False, allow_writing_files=False).fit([[1],[2],[3]], [1,2,1]).predict([[2]]))" || echo "::warning::CatBoost smoke test failed."
+          fi
       - name: Set state path
         run: printf 'PAPER_DB=%s/paper.sqlite3\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Restore SQLite

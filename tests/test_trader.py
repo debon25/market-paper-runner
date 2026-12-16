@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from trader.__main__ import ROOT, connect, notify, run_tick
 from trader.engine import active_decision, ARMS, compare_models, risk_decision, Quote, Rules, account, decide, equity, trial_choice
+from trader.extended import EXTRA, extended_decision, extended_tick
 from trader.experiments import experiment_tick, select_strategy
 from trader.market import HOUR, Bar
 from trader.model import fit
@@ -195,6 +196,51 @@ class TraderTest(unittest.TestCase):
         for part in ["A +3,00","B -3,00","G -12,00","$3 003,00","+$3,00"]:
             self.assertIn(part,msg)
 
+    def test_extended_limits_and_exit_feedback(self):
+        for key, hours in [("hold12",12),("hold24",24),("hold48",48)]:
+            w = account(1000)
+            for i in range(hours+1):
+                d = extended_decision(key,w,.01,.001,Quote(100,100,(i+1)*HOUR),RULES,i*HOUR)
+                self.assertEqual(d["action"], "buy" if not i else "sell" if i==hours else "skip")
+            self.assertLess(d["trade"]["pnl"],0)
+            after = extended_decision(key,w,None,0,Quote(105,105,(hours+2)*HOUR),RULES,(hours+1)*HOUR)
+            self.assertAlmostEqual(after["feedback"]["hold_advantage"],.05)
+            self.assertFalse(after["feedback"]["held"])
+            self.assertGreater(w["exit_stats"]["bias"],0)
+
+    def test_protective_and_learned_exits(self):
+        for key in ["adaptive_exit", "trend"]:
+            w=account(1000)
+            extended_decision(key,w,-.01,0,Quote(100,100,HOUR),RULES,0)
+            d = extended_decision(key,w,-.01, .01 if key=="trend" else 0,
+                                  Quote(105,105,2*HOUR),RULES,HOUR)
+            self.assertEqual(d["action"],"buy")
+            self.assertLess(d["trade"]["pnl"],0)
+            self.assertIsNone(d["feedback"])
+
+    def test_extended_migration_and_cat_failure(self):
+        series=bars(400)
+        state={"model":fit(series,400)}
+        q=Quote(140,140,400*HOUR)
+        compare_models(state,series,q,RULES,[],{})
+        trial=state["trial"]
+        before=json.dumps(trial["accounts"])
+        with patch("trader.extended.cat_signal",side_effect=ImportError), contextlib.redirect_stdout(io.StringIO()):
+            result=extended_tick(trial,series,q,RULES,{})
+        self.assertEqual(tuple(result),EXTRA)
+        self.assertFalse(result["catboost"]["available"])
+        self.assertEqual(extended_tick(trial,series,q,RULES,{}),{})
+        self.assertEqual(before,json.dumps(trial["accounts"]))
+        self.assertEqual(trial["extended"]["observed"],1)
+
+    def test_extended_report(self):
+        row=json.loads(self.daily_row("BTC"))
+        row.update(trial_start=100,extra_start=100,results=list(range(15)))
+        msg=digest(0,[json.dumps(row)]*3)
+        for part in ["A +0,00","H +21,00","O +42,00","$3 003,00"]:
+            self.assertIn(part,msg)
+        self.assertLess(len(msg),500)
+
     def test_risk_exit_and_cooldown(self):
         w = account(1000)
         risk_decision(w, .03, Quote(100, 100, HOUR), RULES, 0)
@@ -230,7 +276,7 @@ class TraderTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             for _ in range(2):
                 run_tick(db, RULES, bars(600), Quote(150, 151, 600*HOUR), "ETH")
-        self.assertEqual(db.execute("SELECT count(*) FROM decisions").fetchone()[0], 11)
+        self.assertEqual(db.execute("SELECT count(*) FROM decisions").fetchone()[0], 19)
         self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0],0)
         with self.assertRaises(ValueError):
             run_tick(db, RULES, bars(600), Quote(150, 151, 600*HOUR), "BTC")
